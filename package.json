@@ -26,6 +26,9 @@
     "app": "./app.tsx",
     "server": "./src/server.ts"
   },
+  "bbMarketplace": {
+    "category": "token-usage-and-limits"
+  },
   "keywords": [
     "bb-plugin",
     "compact",
