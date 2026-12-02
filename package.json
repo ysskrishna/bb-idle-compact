@@ -27,7 +27,8 @@
     "server": "./src/server.ts"
   },
   "bbMarketplace": {
-    "category": "token-usage-and-limits"
+    "category": "token-usage-and-limits",
+    "screenshots": ["./docs/screenshots/marketplace-overview.png"]
   },
   "keywords": [
     "bb-plugin",
