@@ -4,6 +4,8 @@
 
 ### Changed
 
+- The marketplace listing guide now describes self-publishing from releases; the registry pull request and range-bump steps were removed.
+- The category is declared in `package.json` as `bbMarketplace.category`, so the listing no longer depends on the legacy registry entry.
 - The README now installs from GitHub with a version range so `bb plugin update` takes new releases and keeps settings; an exact tag is pinned.
 
 ## [0.1.2]

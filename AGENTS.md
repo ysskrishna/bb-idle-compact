@@ -81,5 +81,5 @@ Copy speaks in tokens, never dollars: subscription users do not pay per token.
   `main`, checks the manifest versions and the plugin, then uses the pinned
   `ysskrishna/changelog-release-action` to publish the matching changelog
   notes. No tag is created by CI and no release by a normal push or PR.
-- Release automation does not submit marketplace entries. Follow
+- The marketplace lists releases itself; no registry PR. See
   `docs/marketplace.md`. Never retag an existing release to repair it.
