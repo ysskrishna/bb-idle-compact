@@ -36,13 +36,15 @@ function fakeBb() {
     { parentThreadId: string | null; archivedAt: number | null; latestAttentionAt: number }
   >();
   /** A sidebar plugin's shelf rows, and whether it is installed and answering. */
-  const sidebar = (state: "ok" | "missing" | "unreachable" | "broken") => ({
+  const sidebar = (state: "ok" | "missing" | "disabled" | "unreachable" | "broken") => ({
     rows: [] as Record<string, unknown>[],
     state,
   });
   const inbox = sidebar("ok");
   const bbSidebar = sidebar("missing");
   const sidebars: Record<string, ReturnType<typeof sidebar>> = { "bb-thread-inbox": inbox, "bb-sidebar": bbSidebar };
+  /** Whether BB's plugin list fails, so the reader cannot tell which sidebars are in use. */
+  const pluginList = { fails: false };
   const bb = {
     storage: {
       kv: {
@@ -82,15 +84,19 @@ function fakeBb() {
           }
           return outputSchema.parse({ rows: target.rows });
         },
-        list: async () => ({
-          plugins: Object.entries(sidebars)
-            .filter(([, target]) => target.state !== "missing")
-            .map(([id, target]) => ({
-              id,
-              enabled: true,
-              status: target.state === "broken" ? "incompatible" : "running",
-            })),
-        }),
+        list: async () => {
+          if (pluginList.fails) throw new Error("HTTP 500: plugin list failed");
+          return {
+            plugins: Object.entries(sidebars)
+              .filter(([, target]) => target.state !== "missing")
+              .map(([id, target]) => ({
+                id,
+                enabled: target.state !== "disabled",
+                status:
+                  target.state === "broken" ? "incompatible" : target.state === "disabled" ? "stopped" : "running",
+              })),
+          };
+        },
       },
       threads: {
         get: async ({ threadId }: { threadId: string }) => {
@@ -133,7 +139,7 @@ function fakeBb() {
       attempt: "start-turn",
       thread: { id: "t1", status: thread.status, providerId: "codex" },
     });
-  return { bb, rpc, thread, ancestors, inbox, bbSidebar, emit, send, rechecks, kv };
+  return { bb, rpc, thread, ancestors, inbox, bbSidebar, pluginList, emit, send, rechecks, kv };
 }
 
 describe("server", () => {
@@ -370,6 +376,76 @@ describe("server", () => {
         expect.stringContaining("bb-sidebar is not running"),
         expect.stringContaining("bb-thread-inbox is not running"),
       ]);
+    });
+
+    it("compacts as before when a sidebar is installed but disabled", async () => {
+      for (const sidebar of ["inbox", "bbSidebar"] as const) {
+        const { thread } = await warmIdle((fake) => {
+          fake[sidebar].state = "disabled";
+        });
+        expect(thread.compacted).toEqual(["t1"]);
+      }
+    });
+
+    it("skips warm compaction when a sidebar fails and BB cannot list plugins", async () => {
+      const { thread } = await warmIdle((fake) => {
+        fake.inbox.state = "missing";
+        fake.pluginList.fails = true;
+      });
+      expect(thread.attempts).toBe(0);
+    });
+
+    it("skips warm compaction when a running sidebar returns rows of the wrong shape", async () => {
+      for (const sidebar of ["inbox", "bbSidebar"] as const) {
+        const { thread } = await warmIdle((fake) => {
+          fake.bbSidebar.state = "ok";
+          fake[sidebar].rows = [{ threadId: "t1", settledAt: "yesterday", snoozedUntil: null }];
+        });
+        expect(thread.attempts).toBe(0);
+      }
+    });
+
+    it("treats rows keyed by object prototype names as unrelated threads", async () => {
+      const { thread } = await warmIdle((fake) => {
+        fake.bbSidebar.state = "ok";
+        fake.bbSidebar.rows = ["__proto__", "constructor", "toString"].map((threadId) => ({ ...SETTLED, threadId }));
+      });
+      expect(thread.compacted).toEqual(["t1"]);
+      expect(({} as Record<string, unknown>).settledAt).toBeUndefined();
+    });
+
+    it("stops walking a thread tree whose parents form a loop", async () => {
+      const { bb, thread } = await idleThread((fake) => {
+        fake.bbSidebar.state = "ok";
+        fake.bbSidebar.rows = [{ ...SETTLED, threadId: "other" }];
+        fake.thread.parentThreadId = "a";
+        fake.ancestors.set("a", { parentThreadId: "b", archivedAt: null, latestAttentionAt: 0 });
+        fake.ancestors.set("b", { parentThreadId: "a", archivedAt: null, latestAttentionAt: 0 });
+      });
+      const get = vi.spyOn(bb.sdk.threads, "get");
+      await vi.advanceTimersByTimeAsync(26 * MIN);
+      expect(thread.compacted).toEqual(["t1"]);
+      expect(get.mock.calls.filter(([{ threadId }]) => threadId === "a" || threadId === "b")).toHaveLength(2);
+    });
+
+    it("skips a thread parked or snoozed in BB Sidebar alone, and compacts one both sidebars show as Active", async () => {
+      const bbSidebarOnly = (row: Record<string, unknown>) => (fake: Fake) => {
+        fake.inbox.state = "missing";
+        fake.bbSidebar.state = "ok";
+        fake.bbSidebar.rows = [row];
+      };
+      const parked = await warmIdle(bbSidebarOnly({ ...SETTLED, settledAt: null, parkedAt: 1 }));
+      expect(parked.thread.attempts).toBe(0);
+      const snoozed = await warmIdle(
+        bbSidebarOnly({ ...SETTLED, settledAt: null, snoozedUntil: 60 * MIN, snoozedAt: 1 }),
+      );
+      expect(snoozed.thread.attempts).toBe(0);
+      const active = await warmIdle((fake) => {
+        fake.bbSidebar.state = "ok";
+        fake.inbox.rows = [{ ...SETTLED, threadId: "other" }];
+        fake.bbSidebar.rows = [{ ...SETTLED, settledAt: null, settledOverride: "active" }];
+      });
+      expect(active.thread.compacted).toEqual(["t1"]);
     });
 
     it("does not promise a background compaction for a filed thread", async () => {
