@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-05
+
 ### Fixed
 
 - Skip compaction before expiry for threads settled, parked, or snoozed in BB Sidebar and their descendants, as for Thread Inbox.

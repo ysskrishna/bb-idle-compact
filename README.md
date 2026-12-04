@@ -46,7 +46,7 @@ bb plugin install bb-idle-compact
 Install the stable release from [Releases](https://github.com/ysskrishna/bb-idle-compact/releases). Installing with a version range lets `bb plugin update` take new releases and keeps your settings. An exact tag such as `@vX.Y.Z` is pinned and can only be changed by removing the plugin, which deletes its settings.
 
 ```sh
-bb plugin install 'git:github.com/ysskrishna/bb-idle-compact@semver:^0.1.2'
+bb plugin install 'git:github.com/ysskrishna/bb-idle-compact@semver:^0.1.3'
 ```
 
 </details>
