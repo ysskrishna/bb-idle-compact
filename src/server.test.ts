@@ -405,13 +405,18 @@ describe("server", () => {
       }
     });
 
-    it("treats rows keyed by object prototype names as unrelated threads", async () => {
-      const { thread } = await warmIdle((fake) => {
+    it("treats thread IDs named like object prototype keys as ordinary threads", async () => {
+      const underParent = (parentId: string, filed: string[]) => (fake: Fake) => {
         fake.bbSidebar.state = "ok";
-        fake.bbSidebar.rows = ["__proto__", "constructor", "toString"].map((threadId) => ({ ...SETTLED, threadId }));
-      });
-      expect(thread.compacted).toEqual(["t1"]);
+        fake.bbSidebar.rows = filed.map((threadId) => ({ ...SETTLED, threadId }));
+        fake.thread.parentThreadId = parentId;
+        fake.ancestors.set(parentId, { parentThreadId: null, archivedAt: null, latestAttentionAt: 0 });
+      };
+      const unrelated = await warmIdle(underParent("hasOwnProperty", ["__proto__", "constructor", "toString"]));
+      expect(unrelated.thread.compacted).toEqual(["t1"]);
       expect(({} as Record<string, unknown>).settledAt).toBeUndefined();
+      const filed = await warmIdle(underParent("__proto__", ["__proto__"]));
+      expect(filed.thread.attempts).toBe(0);
     });
 
     it("stops walking a thread tree whose parents form a loop", async () => {
