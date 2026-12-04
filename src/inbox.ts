@@ -1,10 +1,4 @@
-// Thread Inbox (bb-thread-inbox) lets the user file a thread away: settle,
-// park, or snooze it. A background compaction runs as a turn, which would
-// bring such a thread back to Active and notify, so warm compaction skips it.
-
-export const INBOX_PLUGIN_ID = "bb-thread-inbox";
-
-/** The fields of a Thread Inbox `listLifecycle` row that decide its shelf. */
+/** The fields of a sidebar's `listLifecycle` row that decide its shelf. */
 export interface InboxRow {
   threadId: string;
   settledAt: number | null;
@@ -15,9 +9,8 @@ export interface InboxRow {
 }
 
 /**
- * Whether Thread Inbox shows this row's thread as settled, parked, or snoozed.
- * Mirrors its shelf rule: attention newer than the filing brings a thread back
- * to Active, and a snooze ends at its wake time.
+ * Whether an idle thread is still filed according to its shelf timestamps.
+ * Newer attention wakes a filed thread, and a snooze ends at its wake time.
  */
 export function filedInInbox(row: InboxRow | undefined, latestAttentionAt: number, now: number): boolean {
   if (row === undefined) return false;

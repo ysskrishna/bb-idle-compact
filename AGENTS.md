@@ -9,12 +9,11 @@ composer), message queueing, providers, and thread lifecycle. Reuse those; do
 not add keep-warm pings, thread handoff, dollar estimates, per-thread opt-out,
 or Cursor support (BB cannot compact Cursor threads or read their usage).
 
-Warm compaction skips threads filed in Thread Inbox, or inside a filed thread
-(`bb-thread-inbox`'s `listLifecycle` RPC, read in `src/server-inbox.ts`): its
-turn would reopen the thread tree and notify. Thread Inbox is optional: when it
-is not installed, not enabled, or in a broken state nothing counts as filed;
-when it is starting or running but does not answer, the warm compaction is
-skipped.
+Warm compaction skips threads filed in Thread Inbox or BB Sidebar, including
+children of filed threads. A compaction turn can wake the thread tree and
+notify the user. Both plugins expose shelf timestamps through `listLifecycle`
+(see `src/server-inbox.ts`). Ignore absent, disabled, or broken plugins. If a
+sidebar should answer and its shelves cannot be read, skip warm compaction.
 
 Copy speaks in tokens, never dollars: subscription users do not pay per token.
 

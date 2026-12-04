@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Skip compaction before expiry for threads settled, parked, or snoozed in BB Sidebar and their descendants, as for Thread Inbox.
+
 ### Changed
 
 - The marketplace listing guide now describes self-publishing from releases; the registry pull request and range-bump steps were removed.
