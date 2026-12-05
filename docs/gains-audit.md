@@ -8,11 +8,11 @@ test threads.
 
 | Question | Answer |
 | --- | --- |
-| Return rate | Claude Code: 4 of 18 warm compactions were followed by a message (22%); 3 of them came back after the cache would have expired (17%). Codex: 0 of 2 warm and 0 of 2 manual. |
-| Net saving per returned thread | About +$1.90 to +$4.20 per cold return at Claude Opus 5.5 prices, and -$0.57 for the one return that came back while the cache was still warm. Across all 18 Claude Code warm compactions the fleet is about +$3.90 net after paying for the 14 that nobody came back to. Synthetic tests on contexts just above 100K: +$0.17 and +$0.28 at Sonnet 5.5. |
+| Return rate | Claude Code: 4 of 18 warm compactions were followed by a message (22%); 3 of them came back after the cache would have expired (17%; with 3 of 18 the 95% interval is roughly 6% to 39%). Codex: 0 of 2 warm and 0 of 2 manual. |
+| Net saving per returned thread | About +$1.90 to +$4.20 per cold return at Claude Opus 5.5 prices, and -$0.57 for the one return that came back while the cache was still warm (inferred from timing; +$1.62 if it was already cold). Across all 18 Claude Code warm compactions the fleet is about +$3.90 net after paying for the 14 that nobody came back to; that figure rests on the largest return, and without it the fleet is about -$0.30. Synthetic tests on contexts just above 100K: +$0.17 and +$0.28 at Sonnet 5.5. |
 | Codex dashboard | Not checked. Listed under [Follow-ups](#follow-ups). |
 | Failures | 4 of 26 compaction starts failed (15%): 3 provider rate-limit rejections and 1 compaction that did not shrink the context. All were transient. Separately, 9 warm timers fired for threads that had been deleted (HTTP 404). |
-| Recommendation | Keep warm compaction on. Raise the Claude Code threshold to 30% (`claudeThreshold: 30`); keep everything else at its default. See [Recommendation](#5-recommendation). |
+| Recommendation | Keep warm compaction on, provisionally: the sample is small. Raise the Claude Code threshold to 30% (`claudeThreshold: 30`); keep everything else at its default. See [Recommendation](#5-recommendation). |
 
 ## Data and method
 
@@ -95,20 +95,27 @@ the four real returns logged 2.7M to 3.8M cached tokens because the return
 turn ran many tool calls. They cannot be priced as they are, so the return
 turn is modelled as `tokensAfter` at the cold price. The one return whose
 event split is still on record matches that model: 8 uncached input, 173,555
-cache read, 41,008 cache write on a 46,038-token context. A fix is filed
-under [Follow-ups](#follow-ups).
+cache read, 41,008 cache write on a 46,038-token context. Measuring it
+directly is tracked in [#23](https://github.com/ysskrishna/bb-idle-compact/issues/23).
 
 ### Real entries (Claude Code, warm, returned)
 
 | Entry | Before | After | Idle at return | Avoided | Compaction | Return turn | Net |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| R1 | 281,111 | 46,038 | 60 min (cache alive) | $0.06 | $0.26 | $0.37 | **-$0.57** |
+| R1 | 281,111 | 46,038 | 60 min (cache alive, inferred) | $0.06 | $0.26 | $0.37 | **-$0.57** |
 | R2 | 321,862 | 48,844 | 8.0 h | $2.57 | $0.26 | $0.39 | **+$1.92** |
 | R3 | 366,477 | 50,803 | 1.8 h | $2.93 | $0.27 | $0.41 | **+$2.25** |
 | R4 | 622,107 | 56,631 | 4.8 h | $4.98 | $0.32 | $0.45 | **+$4.20** |
 
 Idle at return counts from the last turn before compaction. The logged
 return fields for these entries are in [Appendix B](#appendix-b-queries).
+
+R1's "cache alive" is inferred from timing, not measured. It returned about
+59.5 minutes after its last turn (4.5 minutes after the compaction fired at
+55), just inside the 60-minute lifetime, and BB's records cannot show
+whether the original context was still cached at that moment. If it was
+already cold, R1 nets **+$1.62** instead of -$0.57 (avoided $2.25), and the
+central fleet net below rises from +$3.90 to about +$6.09.
 
 Across all 18 Claude Code warm compactions:
 
@@ -123,18 +130,24 @@ The 1x rows are a floor that assumes the cold re-read is billed at the plain
 input price instead of the 1-hour write price. Even there, warm compaction
 roughly breaks even; at the price Claude Code actually pays it is positive.
 
+The fleet net rests on three cold returns, and most of it on one: without R4
+(+$4.20) the central fleet net is about **-$0.30**. With 3 cold returns out
+of 18, the 95% interval on the cold-return rate is roughly 6% to 39%
+(Wilson), so the true rate could sit well below or well above break-even.
+
 Real Codex compactions shrank contexts by 73% to 87%. None was returned to,
 so none saved anything.
 
 ### Synthetic entries
 
-Five throwaway test threads on 2026-12-05: three compaction tests (S1 to S3)
-and two controls (C1, C2). The controls were never warm compacted by the
+Six throwaway test threads on 2026-12-05: three compaction tests (S1 to S3),
+two controls (C1, C2), and a third control that never ran a turn, so it cost
+0 and is left out of the results table. The controls were never warm compacted by the
 plugin: they sat below the 100K floor when they went idle. They were not
 untouched, though. Claude Code's own auto-compaction ran on them while they
 were grown, which is why they ended near 40K. Only two Claude Code
 compaction tests (S2, S3) completed; the other Claude Code threads stayed
-under the floor. Each was grown, left idle, and then sent one short follow-up. All
+under the floor. The other five were each grown, left idle, and then sent one short follow-up. All
 three compactions were warm and fired on schedule: 25 minutes after the last
 turn for Codex, 55 minutes for Claude Code. The Claude Code test threads ran
 Claude Sonnet 5.5 on a 200K window, so the dollar figures use Sonnet 5.5
@@ -191,8 +204,10 @@ compacts to about 50K, at the 2x cold price:
 | 300K | 8% | 13% |
 | 500K | 6% | 8% |
 
-The observed cold-return rate is 17%. Contexts of 300K and above clear it
-comfortably; contexts around 200K sit at break-even.
+The observed cold-return rate is 17%, but it rests on 3 cold returns out of
+18 and its 95% interval is roughly 6% to 39%. Contexts of 300K and above
+clear the point estimate (13% at 10K output) but not the bottom of the
+interval; contexts around 200K sit at break-even on the point estimate.
 
 ## 3. Codex dashboard check
 
@@ -216,9 +231,39 @@ Thread Inbox; those are not failures.
 
 ## 5. Recommendation
 
-Keep warm compaction on. With the observed return rate it pays for itself on
-Claude Code, and each cold return saves several times the cost of a
-compaction nobody comes back to.
+Keep warm compaction on, as a provisional verdict. In the central case it
+pays for itself on Claude Code (+$3.90 over 18 compactions), and each cold
+return saves several times the cost of a compaction nobody comes back to.
+The margin is thin, though: it rests on 3 cold returns (17%, 95% interval
+roughly 6% to 39%), and without the largest one (R4) the fleet net is about
+-$0.30. Revisit it once return usage is measured ([#23](https://github.com/ysskrishna/bb-idle-compact/issues/23)) and more returns
+are on record.
+
+### Warm versus compacting on return only
+
+With `warmIdle` off and `coldReturn` on, the plugin compacts only when the
+user comes back after the cache expired: it holds the message, compacts, then
+sends it. Both approaches leave a returned thread on the small context, so
+the return turn and every later turn cost the same. The difference is the
+compaction turn: warm reads the context from cache, compacting on return
+re-reads it cold. Warm also pays for compactions nobody returns to, which
+compacting on return never runs.
+
+| Entry or group | Warm minus compacting on return only |
+| --- | ---: |
+| R1 (cache alive, inferred; no compaction on return) | -$0.57 |
+| R2 | +$2.51 |
+| R3 | +$2.86 |
+| R4 | +$4.85 |
+| 14 not returned | -$3.91 |
+| **All 18, central** | **+$5.74** |
+
+Per cold return, warm saves the context size times the gap between the cold
+price and the cache read price. At the 1x floor the total falls to about
++$0.69, and without R4 the central total is about +$0.89. Warm comes out
+ahead of compacting on return only in every case shown, but by little once
+R4 or the 2x price is taken away. Keeping both on is still right: compacting
+on return catches the threads warm skipped.
 
 Concrete settings:
 
@@ -236,7 +281,8 @@ Concrete settings:
 
 - **`claudeThreshold: 30`** (from 0, which inherits 20%). On a 1M-token window
   this moves the bar from 200K to 300K, where break-even drops from about 20%
-  to about 13%, safely under the observed 17% cold-return rate. In the real
+  to about 13%, under the observed 17% cold-return rate, though inside its
+  6% to 39% interval. In the real
   data it would have skipped 5 compactions of 165K to 272K that nobody came
   back to (about $1.20 at Opus 5.5) and the one 281K return that came back
   while the cache was alive (-$0.57), and kept all three cold returns. On
@@ -249,19 +295,22 @@ Concrete settings:
 - **`coldReturn: true`** stays. No compactions on return happened in the
   window, so there is no data against it.
 
-Four returns is a small sample. The `claudeThreshold` change is filed as an
-idea with these numbers rather than made here, so the default can be revisited
-once the return-usage logging is fixed and more data exists.
+Four returns is a small sample. The `claudeThreshold` change is proposed in
+[#21](https://github.com/ysskrishna/bb-idle-compact/issues/21) with these numbers rather than made here, so the default can be
+revisited once the return-usage logging is fixed and more data exists.
 
 ## Follow-ups
 
-- Check the Codex usage dashboard: cache lifetime and cached-token price.
+- Check the Codex usage dashboard: cache lifetime and cached-token price
+  ([#22](https://github.com/ysskrishna/bb-idle-compact/issues/22)).
 - Log return usage for the first request only, with cache reads and cache
-  writes kept separate, so the saving can be measured instead of modelled.
+  writes kept separate, so the saving can be measured instead of modelled
+  ([#23](https://github.com/ysskrishna/bb-idle-compact/issues/23)).
 - Do not start a warm compaction while the provider is rate limited, and log a
-  compaction that BB's own retry finishes.
-- Cancel warm timers for deleted threads so they stop logging HTTP 404s.
-- Consider raising the default Claude Code threshold to 30%.
+  compaction that BB's own retry finishes ([#24](https://github.com/ysskrishna/bb-idle-compact/issues/24)).
+- Cancel warm timers for deleted threads so they stop logging HTTP 404s
+  ([#25](https://github.com/ysskrishna/bb-idle-compact/issues/25)).
+- Consider raising the default Claude Code threshold to 30% ([#21](https://github.com/ysskrishna/bb-idle-compact/issues/21)).
 
 ## Appendix A: synthetic test threads
 
@@ -295,6 +344,7 @@ Reported usage, summed across each thread's session resets:
 | S3 | 20 | 508,951 | 271,669 | 1,740 | 782,380 |
 | C1 | 24 | 428,501 | 388,075 | 4,496 | 821,096 |
 | C2 | 52 | 1,346,095 | 682,521 | 6,596 | 2,035,264 |
+| Third control (never ran) | 0 | 0 | 0 | 0 | 0 |
 | **All** | | | | | **5,233,544** |
 
 The four Claude Code threads come to about **$6.32 at Sonnet 5.5 prices**
