@@ -8,19 +8,20 @@ test threads.
 
 | Question | Answer |
 | --- | --- |
-| Return rate | Claude Code: 4 of 18 warm compactions were followed by a message (22%); 3 of them came back after the cache would have expired (17%). Codex: 0 of 3 warm and 0 of 2 manual. |
-| Net saving per returned thread | About +$1.90 to +$4.20 per cold return at Claude Opus 5.5 prices, and -$0.57 for the one return that came back while the cache was still warm. Across all 18 Claude Code warm compactions the fleet is about +$3.90 net after paying for the 14 that nobody came back to. |
+| Return rate | Claude Code: 4 of 18 warm compactions were followed by a message (22%); 3 of them came back after the cache would have expired (17%). Codex: 0 of 2 warm and 0 of 2 manual. |
+| Net saving per returned thread | About +$1.90 to +$4.20 per cold return at Claude Opus 5.5 prices, and -$0.57 for the one return that came back while the cache was still warm. Across all 18 Claude Code warm compactions the fleet is about +$3.90 net after paying for the 14 that nobody came back to. Synthetic tests on contexts just above 100K: +$0.17 and +$0.28 at Sonnet 5.5. |
 | Codex dashboard | Not checked. Listed under [Follow-ups](#follow-ups). |
-| Failures | 6 of 29 compaction starts failed (21%): 5 provider rate-limit rejections and 1 compaction that did not shrink the context. All were transient. Separately, 9 warm timers fired for threads that had been deleted (HTTP 404). |
+| Failures | 4 of 26 compaction starts failed (15%): 3 provider rate-limit rejections and 1 compaction that did not shrink the context. All were transient. Separately, 9 warm timers fired for threads that had been deleted (HTTP 404). |
 | Recommendation | Keep warm compaction on. Raise the Claude Code threshold to 30% (`claudeThreshold: 30`); keep everything else at its default. See [Recommendation](#5-recommendation). |
 
 ## Data and method
 
 - **Real entries** are the plugin's own compaction log, read with
   `sqlite3 -readonly` from `plugin_kv`, cross-checked against BB's thread
-  event store (also read-only) and the plugin log. They cover 23 entries:
-  18 Claude Code warm, 3 Codex warm, 2 Codex manual. The query is in
-  [Appendix B](#appendix-b-queries).
+  event store (also read-only) and the plugin log. They cover 22 entries:
+  18 Claude Code warm, 2 Codex warm, 2 Codex manual. The query is in
+  [Appendix B](#appendix-b-queries). Every test thread created for this
+  audit is excluded from them.
 - **Synthetic entries** come from throwaway test threads created for this
   audit, grown past the threshold, left idle until warm compaction fired,
   then sent one short follow-up. They are labelled synthetic everywhere and
@@ -33,7 +34,7 @@ test threads.
 | Provider and kind | Compactions | Returned | Rate | Returned after the cache expired |
 | --- | ---: | ---: | ---: | ---: |
 | Claude Code, warm | 18 | 4 | 22% | 3 (17%) |
-| Codex, warm | 3 | 0 | 0% | 0 |
+| Codex, warm | 2 | 0 | 0% | 0 |
 | Codex, manual | 2 | 0 | 0% | 0 |
 
 The 4 Claude Code returns came back 4.5 minutes, 50 minutes, 3.9 hours and
@@ -122,13 +123,57 @@ The 1x rows are a floor that assumes the cold re-read is billed at the plain
 input price instead of the 1-hour write price. Even there, warm compaction
 roughly breaks even; at the price Claude Code actually pays it is positive.
 
-Real Codex compactions shrank contexts by 73% to 87%, except one warm
-compaction that went from 132,504 to 94,375 tokens (29%). None was returned
-to, so none saved anything.
+Real Codex compactions shrank contexts by 73% to 87%. None was returned to,
+so none saved anything.
 
 ### Synthetic entries
 
-SYNTHETIC_RESULTS
+Five throwaway test threads on 2026-12-05: three compaction tests (S1 to S3)
+and two controls (C1, C2) that stayed below the 100K floor and were never
+compacted. Each was grown, left idle, and then sent one short follow-up. All
+three compactions were warm and fired on schedule: 25 minutes after the last
+turn for Codex, 55 minutes for Claude Code. The Claude Code test threads ran
+Claude Sonnet 5.5 on a 200K window, so the dollar figures use Sonnet 5.5
+prices ($2 input, $10 output, $0.10 cache read, $4 one-hour cache write per
+million tokens). At Opus 5.5 prices they double.
+
+| Entry | Provider | Before | After | Idle at return | Return turn usage | Avoided | Compaction | Return turn | Net |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| S1 | Codex | 135,701 | 30,650 | 30 min | 28,677 input, 0 cached | - | - | - | 28,677 tokens read instead of about 135,701 |
+| S2 | Claude Code | 112,428 | 33,376 | 66 min | 43,098 cache write | $0.45 | $0.11 | $0.17 | **+$0.17** |
+| S3 | Claude Code | 121,868 | 33,678 | 86 min | 18,604 cache read, 24,460 cache write | $0.49 | $0.11 | $0.10 | **+$0.28** |
+| C1 | Claude Code, control | not compacted, about 40.5K | - | 66 min | 16,775 cache read, 30,368 cache write | - | - | - | - |
+| C2 | Claude Code, control | not compacted, about 40.1K | - | 66 min | 16,775 cache read, 31,086 cache write | - | - | - | - |
+
+Compaction cost uses the same 10K-token output estimate as the real entries;
+at 5K the nets are +$0.22 and +$0.33. Both returned Claude Code threads saved
+money even at these small sizes, just above the 100K floor.
+
+What the test threads add to the real data:
+
+- **The return turn is priced from measured usage here.** Each follow-up was
+  one short request, so the logged return fields are first-request usage and
+  can be priced directly. S2 measured $0.17 and S3 $0.10 against $0.13 for
+  the `tokensAfter` model used on the real entries, so that model is in the
+  right range.
+- **A cold return re-reads more than the context, minus a shared prefix.**
+  Every return read 7K to 10K tokens more than the context size, and about
+  17K to 19K tokens of shared prefix (system prompt and tools) were still
+  cached from other threads on 3 of 4 cold returns (C1, C2, S3). The same
+  applies to the re-read that compaction avoids, so the two effects cancel in
+  the net and the real-entry figures stand.
+- **The compaction turn's usage is still not reported.** None of the three
+  compactions produced a usage row, the same as in the real data.
+- **Codex:** S1's return read 28,677 uncached tokens instead of the 135,701
+  it had before compaction. Whether the original Codex cache would still have
+  been alive 30 minutes after the last turn is not known without the
+  dashboard check, so S1 is reported in tokens only.
+
+An earlier set of test threads was abandoned before any follow-up was sent.
+It produced one Codex warm compaction (132,504 to 94,375 tokens, 29%) that was
+never returned to, and two warm compaction failures at about 388K tokens that
+failed within 3 seconds, the same signature as the rate-limit failures above.
+They are excluded from both the real and the synthetic figures.
 
 ### Break-even return rate
 
@@ -157,11 +202,11 @@ From the plugin log over the same 14 days:
 
 | Failure | Count | Cause | Impact |
 | --- | ---: | --- | --- |
-| `compaction of <thread> failed` | 5 | The provider rejected the request on its five-hour rate limit; each failed within 3 seconds. All 5 were warm compactions. | No tokens spent. Two of the threads compacted successfully on a later attempt. In one case BB's own "Please continue." retry finished the compaction later, but the plugin did not log it. |
+| `compaction of <thread> failed` | 3 | The provider rejected the request on its five-hour rate limit; each failed within 3 seconds. All 3 were warm compactions. | No tokens spent. Two of the threads compacted successfully on a later attempt. In one case BB's own "Please continue." retry finished the compaction later, but the plugin did not log it. |
 | `ended without a smaller context` | 1 | The compaction turn ended without shrinking the context. | It compacted successfully an hour later. |
 | `warm compaction of <thread> failed: HTTP 404 Thread not found` | 9 | A warm timer fired for a thread that had been deleted while idle. | None; log noise. |
 
-So 6 of 29 compaction starts failed (21%), all transient. The plugin also
+So 4 of 26 compaction starts failed (15%), all transient. The plugin also
 skipped 7 warm compactions on purpose because the thread was filed in
 Thread Inbox; those are not failures.
 
@@ -216,7 +261,46 @@ once the return-usage logging is fixed and more data exists.
 
 ## Appendix A: synthetic test threads
 
-SYNTHETIC_APPENDIX
+Plugin log entries for the compaction tests, read with the query in
+[Appendix B](#appendix-b-queries) (thread ids replaced by entry labels,
+timestamps in UTC):
+
+```
+S1 codex  warm before=135701 after=30650 at=2026-12-05T20:38:17Z returnedAt=2026-12-05T20:43:31Z returnInputTokens=28677 returnCachedInputTokens=0
+S2 claude warm before=112428 after=33376 at=2026-12-05T21:09:26Z returnedAt=2026-12-05T21:20:31Z returnInputTokens=2     returnCachedInputTokens=43098
+S3 claude warm before=121868 after=33678 at=2026-12-05T21:14:01Z returnedAt=2026-12-05T21:44:23Z returnInputTokens=2     returnCachedInputTokens=43064
+```
+
+Matching plugin log lines (the plugin logs the start of a compaction, not its
+end):
+
+```
+2026-12-05T20:38:08Z info compacting S1 (warm, 135701 tokens)
+2026-12-05T21:09:07Z info compacting S2 (warm, 112428 tokens)
+2026-12-05T21:13:43Z info compacting S3 (warm, 121868 tokens)
+```
+
+### Cost of the test threads
+
+Reported usage, summed across each thread's session resets:
+
+| Thread | Input | Cache read | Cache write | Output | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| S1 (Codex) | 1,174,472 (1,010,103 of them cached) | - | - | 954 | 1,175,426 |
+| S2 | 12 | 279,537 | 138,749 | 1,080 | 419,378 |
+| S3 | 20 | 508,951 | 271,669 | 1,740 | 782,380 |
+| C1 | 24 | 428,501 | 388,075 | 4,496 | 821,096 |
+| C2 | 52 | 1,346,095 | 682,521 | 6,596 | 2,035,264 |
+| **All** | | | | | **5,233,544** |
+
+The four Claude Code threads come to about **$6.32 at Sonnet 5.5 prices**
+($0.26 cache read, $5.92 cache write, $0.14 output). The Codex thread used
+1.18M tokens and is not priced. These totals leave out the 13 Claude Code
+automatic compactions while the threads were grown and the 3 warm
+compactions, because BB reports no usage for compaction turns. The earlier,
+abandoned set of test threads reported a further 278,980 tokens; it reported
+usage for only a few turns, so its real cost was higher and cannot be
+recovered from BB's records.
 
 ## Appendix B: queries
 
