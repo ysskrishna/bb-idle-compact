@@ -129,8 +129,12 @@ so none saved anything.
 ### Synthetic entries
 
 Five throwaway test threads on 2026-12-05: three compaction tests (S1 to S3)
-and two controls (C1, C2) that stayed below the 100K floor and were never
-compacted. Each was grown, left idle, and then sent one short follow-up. All
+and two controls (C1, C2). The controls were never warm compacted by the
+plugin: they sat below the 100K floor when they went idle. They were not
+untouched, though. Claude Code's own auto-compaction ran on them while they
+were grown, which is why they ended near 40K. Only two Claude Code
+compaction tests (S2, S3) completed; the other Claude Code threads stayed
+under the floor. Each was grown, left idle, and then sent one short follow-up. All
 three compactions were warm and fired on schedule: 25 minutes after the last
 turn for Codex, 55 minutes for Claude Code. The Claude Code test threads ran
 Claude Sonnet 5.5 on a 200K window, so the dollar figures use Sonnet 5.5
