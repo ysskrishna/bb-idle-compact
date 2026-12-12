@@ -30,3 +30,17 @@ jobs:
 
       - name: Run lint, format, Knip, typecheck, tests, and build
         run: npm run check
+
+  minimum-bb:
+    # Runs the smoke test on the oldest stable BB inside engines.bb, with the
+    # plugin SDK that BB ships. The typecheck stays out: the tests use the
+    # newest SDK types. See https://github.com/ysskrishna/bb-plugin-ci.
+    permissions:
+      contents: read
+      issues: write # required by the shared workflow; a minimum run never writes an issue
+    uses: ysskrishna/bb-plugin-ci/.github/workflows/bb-compat.yml@v1
+    with:
+      bb-version: minimum
+      checks: npm run e2e:smoke
+      codex-version: latest
+      apt-packages: lsof procps
