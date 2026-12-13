@@ -21,7 +21,7 @@ The GIF records a disposable Codex thread in BB 0.50.1, in two parts joined with
 | **Compact before expiry** | An idle thread above your threshold is compacted a few minutes before its prompt cache expires. On by default, 5 minutes before. |
 | **Compact before sending** | If the cache already expired, the message you send waits while the thread compacts, then sends. On by default. |
 | **Composer pill** | "Auto-compacts in 23m" while the cache is warm, "Compact 412K" in red once it expired, "Compacting" while it runs, and "Compacted 412K → 68K" until your next message. Click the first two to compact now. |
-| **Threshold** | A thread qualifies when its context is over a percentage of the model's window (20% by default) and at least 100K tokens. Below 100K, compacting costs about as much as it saves. |
+| **Threshold** | A thread qualifies when its context is over a percentage of the model's window (20% by default, 30% for Claude Code) and at least 100K tokens. Below 100K, compacting costs about as much as it saves. |
 | **Stats** | The settings page shows the last 30 days: compactions, tokens not re-read, and compactions before expiry versus on return. |
 
 Compaction uses BB's own `/compact`, the same as the composer command, and shows in the thread timeline. It keeps a summary, not the full history. Nothing shows below the threshold, while a turn is running, or on providers the plugin does not support.
