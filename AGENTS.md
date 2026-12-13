@@ -12,8 +12,10 @@ or Cursor support (BB cannot compact Cursor threads or read their usage).
 Warm compaction skips threads filed in Thread Inbox or BB Sidebar, including
 children of filed threads. A compaction turn can wake the thread tree and
 notify the user. Both plugins expose shelf timestamps through `listLifecycle`
-(see `src/server-inbox.ts`). Ignore absent, disabled, or broken plugins. If a
-sidebar should answer and its shelves cannot be read, skip warm compaction.
+(see `src/server-inbox.ts`); any other plugin that publishes a discoverable
+`listLifecycle` with the same row shape is checked too. Ignore absent, disabled,
+or broken plugins. If a sidebar should answer and its shelves cannot be read,
+skip warm compaction.
 
 Copy speaks in tokens, never dollars: subscription users do not pay per token.
 
