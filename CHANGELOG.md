@@ -5,6 +5,8 @@
 ### Fixed
 
 - Deleting an idle thread now cancels its pending compaction before expiry. The timer used to fire anyway and log a `HTTP 404 Thread not found` warning.
+- A compaction before expiry that comes due while the provider is rate limited now waits for the limit to reset, or is skipped with a log line when the reset comes after the cache expires. It used to start a turn that failed at once ([#24](https://github.com/ysskrishna/bb-idle-compact/issues/24)).
+- A compaction that failed and then finished on BB's own retry is now recorded in the log and stats. The thread used to keep its pre-compaction status.
 
 ### Changed
 

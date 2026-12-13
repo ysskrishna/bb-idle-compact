@@ -142,7 +142,7 @@ function fakeBb() {
       attempt: "start-turn",
       thread: { id: "t1", status: thread.status, providerId: "codex" },
     });
-  return { bb, rpc, thread, ancestors, inbox, bbSidebar, pluginList, emit, send, rechecks, warnings, kv };
+  return { bb, rpc, thread, ancestors, inbox, bbSidebar, pluginList, handlers, emit, send, rechecks, warnings, kv };
 }
 
 describe("server", () => {
@@ -255,6 +255,69 @@ describe("server", () => {
     await vi.advanceTimersByTimeAsync(26 * MIN);
     expect(thread.attempts).toBe(0);
     expect(warnings).toEqual([]);
+  });
+
+  describe("provider rate limits", () => {
+    /** A large Codex thread goes idle at 0; its cache expires at 30 minutes, warm compaction is due at 25. */
+    async function idleThread() {
+      vi.useFakeTimers({ now: 0 });
+      const fake = fakeBb();
+      await plugin(fake.bb);
+      fake.thread.rows.push({ type: "turn/completed", createdAt: 0 });
+      fake.thread.usage = { usedTokens: 200_000, modelContextWindow: 475_000 };
+      await fake.emit("thread.idle");
+      return { ...fake, info: vi.spyOn(fake.bb.log, "info") };
+    }
+
+    it("waits for the reset when the provider is rate limited", async () => {
+      const { thread, info } = await idleThread();
+      const blocked = { status: "blocked", windows: [{ status: "blocked", resetsAtMs: 27 * MIN }] };
+      thread.rows.push({ type: "provider/rateLimits/updated", createdAt: 0, data: { rateLimits: blocked } });
+      await vi.advanceTimersByTimeAsync(26 * MIN);
+      expect(thread.attempts).toBe(0);
+      expect(info).toHaveBeenCalledWith(expect.stringContaining("rescheduling warm compaction of t1"));
+      await vi.advanceTimersByTimeAsync(2 * MIN);
+      expect(thread.compacted).toEqual(["t1"]);
+    });
+
+    it("skips warm compaction when another thread's limit outlasts the cache", async () => {
+      const { thread, handlers, info } = await idleThread();
+      const rateLimits = {
+        providerId: "codex",
+        status: "blocked",
+        windows: [{ status: "blocked", resetsAtMs: 90 * MIN }],
+      };
+      await handlers.get("turn.failed")?.({ threadId: "t2", errorInfo: { category: "rate-limit" }, rateLimits });
+      await vi.advanceTimersByTimeAsync(31 * MIN);
+      expect(thread.attempts).toBe(0);
+      expect(info).toHaveBeenCalledWith(expect.stringContaining("skipping warm compaction of t1"));
+    });
+  });
+
+  it("logs a compaction that BB's retry finishes after ours failed", async () => {
+    vi.useFakeTimers({ now: 0 });
+    const { bb, rpc, thread, emit, warnings } = fakeBb();
+    await plugin(bb);
+    thread.rows.push({ type: "turn/completed", createdAt: 0 });
+    thread.usage = { usedTokens: 200_000, modelContextWindow: 475_000 };
+    await vi.advanceTimersByTimeAsync(MIN);
+    await rpc.compact_now?.({ threadId: "t1" });
+    await emit("thread.active");
+    thread.status = "error";
+    await emit("thread.failed");
+    expect(warnings).toEqual(["compaction of t1 failed"]);
+    // BB retries the failed turn later, and this time the context compacts.
+    await vi.advanceTimersByTimeAsync(10 * MIN);
+    thread.status = "active";
+    await emit("thread.active");
+    thread.rows.push({ type: "thread/compacted", createdAt: Date.now() });
+    thread.usage = { usedTokens: 30_000, modelContextWindow: 475_000 };
+    thread.status = "idle";
+    await emit("thread.idle");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await rpc.stats?.({})).toMatchObject({ compactions: 1, manual: 1 });
+    // The retry is not a return to the compacted thread.
+    expect(await rpc.thread_status?.({ threadId: "t1" })).toMatchObject({ state: "compacted", tokensAfter: 30_000 });
   });
 
   describe("sidebar shelves", () => {

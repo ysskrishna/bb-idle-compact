@@ -1,6 +1,7 @@
 // Reads what the policy needs about one thread from BB.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { type Provider, providerOf, type Settings, type ThreadFacts, ttlFor } from "./policy.js";
+import type { LimitReport } from "./ratelimit.js";
 
 interface TokenUsageRow {
   createdAt: number;
@@ -43,6 +44,19 @@ export async function lastCompactedAt(bb: BbPluginApi, threadId: string): Promis
     limit: "1",
   });
   return rows[0]?.createdAt ?? null;
+}
+
+/** The thread's latest provider rate-limit snapshot, or null. */
+export async function lastRateLimits(bb: BbPluginApi, threadId: string): Promise<LimitReport | null> {
+  const rows = await bb.sdk.threads.events.list({
+    threadId,
+    types: ["provider/rateLimits/updated"],
+    order: "desc",
+    limit: "1",
+  });
+  const row = rows[0];
+  if (row?.type !== "provider/rateLimits/updated") return null;
+  return { state: row.data.rateLimits, rejected: false, at: row.createdAt };
 }
 
 async function lastTurnCompletedAt(bb: BbPluginApi, threadId: string): Promise<number | null> {
