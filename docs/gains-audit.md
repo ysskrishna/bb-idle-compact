@@ -39,8 +39,9 @@ test threads.
 
 The 4 Claude Code returns came back 4.5 minutes, 50 minutes, 3.9 hours and
 7.1 hours after compaction. Warm compaction fires 55 minutes into a 60-minute
-cache lifetime, so the 4.5-minute return arrived while the original cache was
-still alive and did not need the compaction.
+cache lifetime, so the 4.5-minute return most likely arrived while the
+original cache was still alive (inferred from timing, not measured) and, if
+so, did not need the compaction.
 
 Several of the 14 Claude Code threads that did not return were archived
 afterwards, which matches the expected pattern: a lot of idle threads are
@@ -141,18 +142,18 @@ so none saved anything.
 ### Synthetic entries
 
 Six throwaway test threads on 2026-12-05: three compaction tests (S1 to S3),
-two controls (C1, C2), and a third control that never ran a turn, so it cost
-0 and is left out of the results table. The controls were never warm compacted by the
-plugin: they sat below the 100K floor when they went idle. They were not
-untouched, though. Claude Code's own auto-compaction ran on them while they
-were grown, which is why they ended near 40K. Only two Claude Code
+two controls (C1, C2), and a third control that never ran a turn, so it cost 0
+and is left out of the results table. The controls were never warm compacted
+by the plugin: they sat below the 100K floor when they went idle. They were
+not untouched, though. Claude Code's own auto-compaction ran on them while
+they were grown, which is why they ended near 40K. Only two Claude Code
 compaction tests (S2, S3) completed; the other Claude Code threads stayed
-under the floor. The other five were each grown, left idle, and then sent one short follow-up. All
-three compactions were warm and fired on schedule: 25 minutes after the last
-turn for Codex, 55 minutes for Claude Code. The Claude Code test threads ran
-Claude Sonnet 5.5 on a 200K window, so the dollar figures use Sonnet 5.5
-prices ($2 input, $10 output, $0.10 cache read, $4 one-hour cache write per
-million tokens). At Opus 5.5 prices they double.
+under the floor. The other five were each grown, left idle, and then sent one
+short follow-up. All three compactions were warm and fired on schedule: 25
+minutes after the last turn for Codex, 55 minutes for Claude Code. The Claude
+Code test threads ran Claude Sonnet 5.5 on a 200K window, so the dollar
+figures use Sonnet 5.5 prices ($2 input, $10 output, $0.10 cache read, $4
+one-hour cache write per million tokens). At Opus 5.5 prices they double.
 
 | Entry | Provider | Before | After | Idle at return | Return turn usage | Avoided | Compaction | Return turn | Net |
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
@@ -231,23 +232,31 @@ Thread Inbox; those are not failures.
 
 ## 5. Recommendation
 
-Keep warm compaction on, as a provisional verdict. In the central case it
-pays for itself on Claude Code (+$3.90 over 18 compactions), and each cold
-return saves several times the cost of a compaction nobody comes back to.
-The margin is thin, though: it rests on 3 cold returns (17%, 95% interval
-roughly 6% to 39%), and without the largest one (R4) the fleet net is about
--$0.30. Revisit it once return usage is measured ([#23](https://github.com/ysskrishna/bb-idle-compact/issues/23)) and more returns
-are on record.
+Keep warm compaction on, as a provisional verdict. In the central case it pays
+for itself on Claude Code (+$3.90 over 18 compactions), and each cold return
+saves several times the cost of a compaction nobody comes back to. The margin
+is thin, though: it rests on 3 cold returns (17%, 95% interval roughly 6% to
+39%), and without the largest one (R4) the fleet net is about -$0.30. Revisit
+it once return usage is measured
+([#23](https://github.com/ysskrishna/bb-idle-compact/issues/23)) and more
+returns are on record.
 
 ### Warm versus compacting on return only
 
 With `warmIdle` off and `coldReturn` on, the plugin compacts only when the
 user comes back after the cache expired: it holds the message, compacts, then
-sends it. Both approaches leave a returned thread on the small context, so
-the return turn and every later turn cost the same. The difference is the
-compaction turn: warm reads the context from cache, compacting on return
-re-reads it cold. Warm also pays for compactions nobody returns to, which
-compacting on return never runs.
+sends it. For a return after the cache expired, both approaches leave the
+thread on the small context, so the return turn and every later turn cost the
+same. The difference is the compaction turn: warm reads the context from
+cache, compacting on return re-reads it cold. Warm also pays for compactions
+nobody returns to, which compacting on return never runs.
+
+A return while the cache is still alive is different. Compacting on return
+does not compact it, so the thread stays on its full context and reads it
+from cache. That is R1's case if its cache was alive (inferred): it would
+have stayed at 281K instead of dropping to 46K. The table counts costs up to
+and including the return turn, so it does not price R1's later turns on the
+larger context.
 
 | Entry or group | Warm minus compacting on return only |
 | --- | ---: |
@@ -281,12 +290,12 @@ Concrete settings:
 
 - **`claudeThreshold: 30`** (from 0, which inherits 20%). On a 1M-token window
   this moves the bar from 200K to 300K, where break-even drops from about 20%
-  to about 13%, under the observed 17% cold-return rate, though inside its
-  6% to 39% interval. In the real
-  data it would have skipped 5 compactions of 165K to 272K that nobody came
-  back to (about $1.20 at Opus 5.5) and the one 281K return that came back
-  while the cache was alive (-$0.57), and kept all three cold returns. On
-  200K windows the 100K floor still applies, so nothing changes there.
+  to about 13%, under the observed 17% cold-return rate, though inside its 6%
+  to 39% interval. In the real data it would have skipped 5 compactions of
+  165K to 272K that nobody came back to (about $1.20 at Opus 5.5) and the one
+  281K return that came back while the cache was alive (inferred; -$0.57), and
+  kept all three cold returns. On 200K windows the 100K floor still applies,
+  so nothing changes there.
 - **`threshold: 20` and `codexThreshold: 0`** stay. Codex has no returns yet,
   which is too little to raise or lower it on; decide after the dashboard
   check.
@@ -296,8 +305,9 @@ Concrete settings:
   window, so there is no data against it.
 
 Four returns is a small sample. The `claudeThreshold` change is proposed in
-[#21](https://github.com/ysskrishna/bb-idle-compact/issues/21) with these numbers rather than made here, so the default can be
-revisited once the return-usage logging is fixed and more data exists.
+[#21](https://github.com/ysskrishna/bb-idle-compact/issues/21) with these
+numbers rather than made here, so the default can be revisited once the
+return-usage logging is fixed and more data exists.
 
 ## Follow-ups
 
@@ -347,14 +357,14 @@ Reported usage, summed across each thread's session resets:
 | Third control (never ran) | 0 | 0 | 0 | 0 | 0 |
 | **All** | | | | | **5,233,544** |
 
-The four Claude Code threads come to about **$6.32 at Sonnet 5.5 prices**
-($0.26 cache read, $5.92 cache write, $0.14 output). The Codex thread used
-1.18M tokens and is not priced. These totals leave out the 13 Claude Code
-automatic compactions while the threads were grown and the 3 warm
-compactions, because BB reports no usage for compaction turns. The earlier,
-abandoned set of test threads reported a further 278,980 tokens; it reported
-usage for only a few turns, so its real cost was higher and cannot be
-recovered from BB's records.
+The four Claude Code threads that ran a turn (S2, S3, C1, C2) come to about
+**$6.32 at Sonnet 5.5 prices** ($0.26 cache read, $5.92 cache write, $0.14
+output). The Codex thread used 1.18M tokens and is not priced. These totals
+leave out the 13 Claude Code automatic compactions while the threads were
+grown and the 3 warm compactions, because BB reports no usage for compaction
+turns. The earlier, abandoned set of test threads reported a further 278,980
+tokens; it reported usage for only a few turns, so its real cost was higher
+and cannot be recovered from BB's records.
 
 ## Appendix B: queries
 
