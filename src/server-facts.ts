@@ -1,14 +1,15 @@
 // Reads what the policy needs about one thread from BB.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { type Provider, providerOf, type Settings, type ThreadFacts, ttlFor } from "./policy.js";
+import type { UsageRow } from "./log.js";
 import type { LimitReport } from "./ratelimit.js";
 
-interface TokenUsageRow {
-  createdAt: number;
-  inputTokens: number;
-  cachedInputTokens: number;
+interface TokenUsageRow extends UsageRow {
   promptCacheTtlMs: number | null;
 }
+
+/** Turn items that are not tool calls, so finishing one does not start another request. */
+const NOT_TOOLS = new Set(["agentMessage", "reasoning", "userMessage", "plan", "planSteps", "contextCompaction"]);
 
 /** BB rejects event pages larger than this. */
 export const MAX_EVENT_PAGE = 100;
@@ -28,11 +29,39 @@ export async function tokenUsage(bb: BbPluginApi, threadId: string, limit: numbe
             createdAt: row.createdAt,
             inputTokens: row.data.tokenUsage.last.inputTokens,
             cachedInputTokens: row.data.tokenUsage.last.cachedInputTokens,
+            cacheReadInputTokens: row.data.tokenUsage.last.cacheReadInputTokens ?? null,
+            cacheWriteInputTokens: row.data.tokenUsage.last.cacheWriteInputTokens ?? null,
             promptCacheTtlMs: row.data.tokenUsage.promptCacheTtlMs ?? null,
           },
         ]
       : [],
   );
+}
+
+/** When the first tool call finished at or after `since`, or null. */
+export async function firstToolAt(bb: BbPluginApi, threadId: string, since: number): Promise<number | null> {
+  const rows = await bb.sdk.threads.events.list({
+    threadId,
+    types: ["item/completed"],
+    order: "desc",
+    limit: String(MAX_EVENT_PAGE),
+  });
+  const tools = rows.filter(
+    (row) => row.type === "item/completed" && row.createdAt >= since && !NOT_TOOLS.has(row.data.item.type),
+  );
+  return tools.at(-1)?.createdAt ?? null;
+}
+
+/** When someone last sent the thread a message, or null. */
+export async function lastUserTurnAt(bb: BbPluginApi, threadId: string): Promise<number | null> {
+  const rows = await bb.sdk.threads.events.list({
+    threadId,
+    types: ["client/turn/requested"],
+    order: "desc",
+    limit: String(MAX_EVENT_PAGE),
+  });
+  const user = rows.find((row) => row.type === "client/turn/requested" && row.data.initiator === "user");
+  return user?.createdAt ?? null;
 }
 
 /** When the thread last reported a compaction, or null. */

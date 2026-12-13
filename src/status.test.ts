@@ -29,8 +29,9 @@ const compacted: LogEntry = {
   tokensAfter: 68_000,
   at: 5,
   returnedAt: null,
-  returnInputTokens: null,
-  returnCachedInputTokens: null,
+  returnUncachedTokens: null,
+  returnCacheReadTokens: null,
+  returnCacheWriteTokens: null,
 };
 
 describe("threadStatus", () => {

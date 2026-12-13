@@ -3,21 +3,22 @@
 // context at full price.
 import type { BbPluginApi, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
 import { rpcContract, SETTINGS_CHANGED, STATUS_CHANGED, type ThreadStatus } from "./contract.js";
-import { lastCompactedAt, lastRateLimits, loadFacts, loadTiming, MAX_EVENT_PAGE, tokenUsage } from "./server-facts.js";
-import { formatTokens } from "./format.js";
 import {
-  addEntry,
-  awaitingReturn,
-  type CompactionKind,
-  fillReturnUsage,
-  type LogEntry,
-  markReturned,
-  stats,
-} from "./log.js";
+  lastCompactedAt,
+  lastRateLimits,
+  lastUserTurnAt,
+  loadFacts,
+  loadTiming,
+  MAX_EVENT_PAGE,
+  tokenUsage,
+} from "./server-facts.js";
+import { formatTokens } from "./format.js";
+import { addEntry, awaitingReturn, type CompactionKind, type LogEntry, markReturned, parseLog, stats } from "./log.js";
 import { evaluate, type Provider, providerOf, type Settings, warmDueAt } from "./policy.js";
 import { type LimitReport, rateLimitedUntil } from "./ratelimit.js";
 import { createInboxReader } from "./server-inbox.js";
 import { createSettingsStore } from "./server-settings.js";
+import { createReturnUsage } from "./server-usage.js";
 import { threadStatus } from "./status.js";
 import { addObservation, estimateTtl, type Observation, observe, summarize } from "./ttl.js";
 
@@ -50,7 +51,7 @@ export default async function plugin(bb: BbPluginApi) {
   /** Compactions this plugin started and has not seen finish. */
   const running = new Map<string, Running>();
   /** Our compactions whose turn failed; BB's own retry may still finish them. */
-  const failed = new Map<string, Running>();
+  const failed = new Map<string, Running & { failedAt: number; retried?: boolean }>();
   /** The latest rate-limit report from a failed turn, per provider ID. */
   const limits = new Map<string, LimitReport>();
   /** Cold-return gate per thread: waiting on our compaction, or released. */
@@ -68,9 +69,18 @@ export default async function plugin(bb: BbPluginApi) {
     queue = next.catch(() => {});
     return next;
   }
-  const readLog = async () => (await kv.get<LogEntry[]>(LOG_KEY)) ?? [];
+  const readLog = async () => parseLog(await kv.get<Partial<LogEntry>[]>(LOG_KEY));
+  const readIdle = async () => (await kv.get<IdleRecords>(IDLE_KEY)) ?? {};
   const readObservations = async () => (await kv.get<Observation[]>(OBS_KEY)) ?? [];
   const learnedTtl = async () => estimateTtl(await readObservations());
+  const returnUsage = createReturnUsage(bb, {
+    read: readLog,
+    update: (update) =>
+      serial(async () => {
+        const next = update(await readLog());
+        if (next !== null) await kv.set(LOG_KEY, next);
+      }),
+  });
 
   function changed(threadId?: string) {
     bb.realtime.publish(STATUS_CHANGED, threadId === undefined ? {} : { threadId });
@@ -126,8 +136,9 @@ export default async function plugin(bb: BbPluginApi) {
         tokensAfter,
         at: now,
         returnedAt: startedAt !== undefined && startedAt > run.startedAt ? startedAt : null,
-        returnInputTokens: null,
-        returnCachedInputTokens: null,
+        returnUncachedTokens: null,
+        returnCacheReadTokens: null,
+        returnCacheWriteTokens: null,
       };
       await kv.set(LOG_KEY, addEntry(await readLog(), entry, now));
     });
@@ -184,19 +195,6 @@ export default async function plugin(bb: BbPluginApi) {
     await serial(async () => kv.set(OBS_KEY, addObservation(await readObservations(), next)));
   }
 
-  async function recordReturnUsage(threadId: string) {
-    const log = await readLog();
-    const entry = [...log].reverse().find((e) => e.threadId === threadId);
-    if (entry === undefined || entry.returnedAt === null || entry.returnInputTokens !== null) return;
-    const rows = await tokenUsage(bb, threadId, MAX_EVENT_PAGE);
-    const returnedAt = entry.returnedAt;
-    if (rows.length === MAX_EVENT_PAGE && rows.every((r) => r.createdAt >= returnedAt)) return;
-    await serial(async () => {
-      const next = fillReturnUsage(await readLog(), threadId, rows);
-      if (next !== null) await kv.set(LOG_KEY, next);
-    });
-  }
-
   function cancelWarm(threadId: string) {
     const timer = warmTimers.get(threadId);
     if (timer !== undefined) clearTimeout(timer);
@@ -240,6 +238,8 @@ export default async function plugin(bb: BbPluginApi) {
     const reports = [limits.get(providerId), await lastRateLimits(bb, threadId)].filter(
       (report): report is LimitReport => report !== undefined && report !== null,
     );
+    // The thread may have moved on, or been archived or deleted, during the read.
+    if ((await readIdle())[threadId]?.at !== idleAt) return true;
     const until = rateLimitedUntil(reports, Date.now());
     if (until === null) return false;
     const retryAt = until + AFTER_RESET_MS;
@@ -267,8 +267,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function warmCheckAndStart(threadId: string, providerId: string, idleAt: number) {
-    const idle = (await kv.get<IdleRecords>(IDLE_KEY)) ?? {};
-    if (idle[threadId]?.at !== idleAt) return; // newer activity since
+    if ((await readIdle())[threadId]?.at !== idleAt) return; // newer activity since
     const thread = await bb.sdk.threads.get({ threadId });
     if (thread.status !== "idle" || thread.archivedAt !== null || running.has(threadId)) return;
     const s = await settings.get();
@@ -291,23 +290,40 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function rearmAll() {
     const s = await settings.get();
-    const idle = (await kv.get<IdleRecords>(IDLE_KEY)) ?? {};
+    const idle = await readIdle();
     for (const [threadId, { at, providerId }] of Object.entries(idle)) {
       await armWarm(threadId, providerId, at, s).catch(() => {});
     }
   }
 
+  /**
+   * The first turn after our failed compaction, unless someone sent a message
+   * since the failure, is BB's retry of it, not a return. Any later turn is.
+   */
+  async function isRetry(threadId: string): Promise<boolean> {
+    const pending = failed.get(threadId);
+    if (pending === undefined) return false;
+    const userAt = pending.retried === true ? null : await lastUserTurnAt(bb, threadId).catch(() => null);
+    if (pending.retried !== true && (userAt === null || userAt < pending.failedAt)) {
+      pending.retried = true;
+      return true;
+    }
+    failed.delete(threadId);
+    return false;
+  }
+
   bb.events.on("thread.active", async ({ thread }) => {
     cancelWarm(thread.id);
-    // A turn after our failed compaction may be BB's retry of it, not a return.
-    if (!running.has(thread.id) && !failed.has(thread.id)) {
+    if (!running.has(thread.id) && !(await isRetry(thread.id))) {
       lastActive.set(thread.id, Date.now());
       // A held message that was sent another way, or deleted, never used its release.
       if (gate.get(thread.id) === "done") gate.delete(thread.id);
       // A new turn after our compaction: the "Compacted" pill has done its job.
       await serial(async () => {
         const next = markReturned(await readLog(), thread.id, Date.now());
-        if (next !== null) await kv.set(LOG_KEY, next);
+        if (next === null) return;
+        await kv.set(LOG_KEY, next);
+        returnUsage.returned(thread.id);
       });
     }
     changed(thread.id);
@@ -322,7 +338,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (providerOf(thread.providerId) === null) return;
     const now = Date.now();
     const previous = await serial(async () => {
-      const idle = (await kv.get<IdleRecords>(IDLE_KEY)) ?? {};
+      const idle = await readIdle();
       const before = idle[id];
       idle[id] = { at: now, providerId: thread.providerId, ...(run === undefined ? {} : { compacted: true }) };
       for (const [key, value] of Object.entries(idle)) {
@@ -340,7 +356,7 @@ export default async function plugin(bb: BbPluginApi) {
       );
       return;
     }
-    await recordReturnUsage(id).catch((error) => bb.log.warn(`could not read return usage of ${id}: ${String(error)}`));
+    await returnUsage.record(id, true);
     // After a compaction the next request has a new prefix and misses the cache
     // whatever the lifetime, so it says nothing about how long the cache lives.
     if (providerOf(thread.providerId) === "codex" && previous !== undefined && !previous.compacted) {
@@ -357,7 +373,7 @@ export default async function plugin(bb: BbPluginApi) {
     running.delete(thread.id);
     if (gate.get(thread.id) === "compacting") gate.set(thread.id, "done");
     if (run === undefined) return;
-    failed.set(thread.id, run);
+    failed.set(thread.id, { ...run, failedAt: Date.now() });
     bb.log.warn(`compaction of ${thread.id} failed`);
     changed(thread.id);
     await bb.experimental_hooks.recheck("message.dispatch");
@@ -386,31 +402,37 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
 
-  bb.events.on("thread.archived", ({ thread }) => {
-    cancelWarm(thread.id);
-  });
-
-  // A deleted thread answers 404 from then on: drop its timer and its idle
-  // record, so neither the timer nor a later re-arm asks BB about it.
-  bb.events.on("thread.deleted", async ({ thread }) => {
-    const id = thread.id;
+  // An archived or deleted thread is not compacted in the background: drop its
+  // timer, any pending retry and its idle record, so neither a timer nor a
+  // later re-arm asks BB about it. A deleted thread answers 404 from then on.
+  async function forget(id: string) {
     cancelWarm(id);
-    running.delete(id);
     failed.delete(id);
-    gate.delete(id);
-    lastActive.delete(id);
+    returnUsage.forget(id);
     await serial(async () => {
-      const idle = (await kv.get<IdleRecords>(IDLE_KEY)) ?? {};
+      const idle = await readIdle();
       if (!(id in idle)) return;
       delete idle[id];
       await kv.set(IDLE_KEY, idle);
     });
+  }
+
+  bb.events.on("thread.archived", ({ thread }) => forget(thread.id));
+
+  bb.events.on("thread.deleted", async ({ thread }) => {
+    running.delete(thread.id);
+    gate.delete(thread.id);
+    lastActive.delete(thread.id);
+    await forget(thread.id);
   });
 
   // BB reports the context size a moment after a turn ends. Refresh the pill
-  // when an idle thread gets such a late update.
-  bb.events.on("experimental_thread.events", ({ thread }) => {
-    if (thread.status === "idle" && providerOf(thread.providerId) !== null) changed(thread.id);
+  // when an idle thread gets such a late update. While a return turn runs,
+  // catch the usage of its first request before later requests replace it.
+  bb.events.on("experimental_thread.events", async ({ thread }) => {
+    if (providerOf(thread.providerId) === null) return;
+    if (thread.status === "idle") changed(thread.id);
+    else await returnUsage.record(thread.id, false);
   });
 
   async function statusOf(threadId: string): Promise<ThreadStatus> {
