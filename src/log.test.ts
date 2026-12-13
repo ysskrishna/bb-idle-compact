@@ -7,6 +7,7 @@ import {
   type LogEntry,
   MAX_ENTRIES,
   markReturned,
+  parseLog,
   STATS_WINDOW_MS,
   stats,
 } from "./log.js";
@@ -20,9 +21,17 @@ const entry = (over: Partial<LogEntry> = {}): LogEntry => ({
   tokensAfter: 60_000,
   at: 1_000,
   returnedAt: null,
-  returnInputTokens: null,
-  returnCachedInputTokens: null,
+  returnUncachedTokens: null,
+  returnCacheReadTokens: null,
+  returnCacheWriteTokens: null,
   ...over,
+});
+const row = (createdAt: number, inputTokens: number, cachedInputTokens: number, read?: number, write?: number) => ({
+  createdAt,
+  inputTokens,
+  cachedInputTokens,
+  cacheReadInputTokens: read ?? null,
+  cacheWriteInputTokens: write ?? null,
 });
 
 describe("addEntry", () => {
@@ -52,21 +61,57 @@ describe("awaitingReturn and markReturned", () => {
 });
 
 describe("fillReturnUsage", () => {
-  it("records the first request after returning", () => {
+  // A return turn of three requests: two tool calls finished at 250 and 350.
+  it("records a Codex return's first request, not the later ones in the same turn", () => {
     const log = [entry({ returnedAt: 100 })];
     const rows = [
-      { createdAt: 300, inputTokens: 70_000, cachedInputTokens: 65_000 },
-      { createdAt: 200, inputTokens: 62_000, cachedInputTokens: 0 },
-      { createdAt: 50, inputTokens: 400_000, cachedInputTokens: 390_000 },
+      row(400, 72_000, 66_000),
+      row(300, 70_000, 65_000),
+      row(200, 62_000, 1_000),
+      row(50, 400_000, 390_000),
     ];
-    const next = fillReturnUsage(log, "t1", rows);
-    expect(next?.[0]?.returnInputTokens).toBe(62_000);
-    expect(next?.[0]?.returnCachedInputTokens).toBe(0);
-    expect(fillReturnUsage(next ?? [], "t1", rows)).toBeNull();
+    const next = fillReturnUsage(log, "t1", rows, 250);
+    expect(next?.[0]).toMatchObject({
+      returnUncachedTokens: 61_000,
+      returnCacheReadTokens: 1_000,
+      returnCacheWriteTokens: 0,
+    });
+    expect(fillReturnUsage(next ?? [], "t1", rows, 250)).toBeNull();
+    // Caught late, the first report BB still has is a later request's: not the first request.
+    expect(fillReturnUsage(log, "t1", rows.slice(0, 2), 250)).toBeNull();
+  });
+  it("records a Claude Code return only when its one report per turn covers a single request", () => {
+    const claude = [entry({ provider: "claude", returnedAt: 100 })];
+    // Cache reads and writes arrive added together in cachedInputTokens; the split fields tell them apart.
+    const turn = [row(400, 12, 300_647, 258_547, 42_100)];
+    expect(fillReturnUsage(claude, "t1", turn, 250)).toBeNull();
+    expect(fillReturnUsage(claude, "t1", turn, null)?.[0]).toMatchObject({
+      returnUncachedTokens: 12,
+      returnCacheReadTokens: 258_547,
+      returnCacheWriteTokens: 42_100,
+    });
+    expect(fillReturnUsage(claude, "t1", [row(400, 12, 300_647)], null)).toBeNull();
   });
   it("waits for a return and for a report after it", () => {
-    expect(fillReturnUsage([entry()], "t1", [{ createdAt: 5_000, inputTokens: 1, cachedInputTokens: 0 }])).toBeNull();
-    expect(fillReturnUsage([entry({ returnedAt: 100 })], "t1", [])).toBeNull();
+    expect(fillReturnUsage([entry()], "t1", [row(5_000, 1, 0)], null)).toBeNull();
+    expect(fillReturnUsage([entry({ returnedAt: 100 })], "t1", [], null)).toBeNull();
+  });
+});
+
+describe("parseLog", () => {
+  it("loads entries stored before the return usage was split", () => {
+    const { returnUncachedTokens, returnCacheReadTokens, returnCacheWriteTokens, ...old } = entry({ returnedAt: 100 });
+    const stored = [{ ...old, returnInputTokens: 2_800_000, returnCachedInputTokens: 2_700_000 }];
+    const [loaded] = parseLog(stored);
+    expect(loaded).toMatchObject({
+      ...old,
+      returnUncachedTokens: null,
+      returnCacheReadTokens: null,
+      returnCacheWriteTokens: null,
+    });
+    // The old whole-turn totals do not count as the first request.
+    expect(stats(parseLog(stored), 1_000).tokensNotReRead).toBe(400_000 - 60_000);
+    expect(parseLog(undefined)).toEqual([]);
   });
 });
 
@@ -78,11 +123,19 @@ describe("stats", () => {
       entry({ at: now - DAY, returnedAt: now }),
       entry({ at: now - DAY, kind: "cold", tokensBefore: 200_000, tokensAfter: 50_000, returnedAt: now }),
       entry({ at: now - DAY, kind: "manual" }),
+      // Measured: the first request read 2,000 uncached and wrote 48,000 to the cache.
+      entry({
+        at: now - DAY,
+        returnedAt: now,
+        returnUncachedTokens: 2_000,
+        returnCacheReadTokens: 9_000,
+        returnCacheWriteTokens: 48_000,
+      }),
     ];
     expect(stats(log, now)).toEqual({
-      compactions: 3,
-      tokensNotReRead: 340_000 + 150_000,
-      beforeExpiry: 1,
+      compactions: 4,
+      tokensNotReRead: 340_000 + 150_000 + 350_000,
+      beforeExpiry: 2,
       onReturn: 1,
       manual: 1,
     });

@@ -25,6 +25,8 @@ function fakeBb() {
     deleted: false,
     /** Delay for event reads, to make concurrent work overlap. */
     listDelayMs: 0,
+    /** Runs during an event read, to change things while the server awaits it. */
+    onList: null as ((types: string[]) => Promise<void>) | null,
     usage: null as { usedTokens: number; modelContextWindow: number } | null,
     rows: [] as Row[],
     compacted: [] as string[],
@@ -127,6 +129,7 @@ function fakeBb() {
         events: {
           list: async ({ types }: { types: string[] }) => {
             if (thread.listDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, thread.listDelayMs));
+            await thread.onList?.(types);
             return thread.rows.filter((row) => types.includes(row.type)).sort((a, b) => b.createdAt - a.createdAt);
           },
         },
@@ -279,6 +282,24 @@ describe("server", () => {
       await vi.advanceTimersByTimeAsync(2 * MIN);
       expect(thread.compacted).toEqual(["t1"]);
     });
+
+    it.each(["thread.archived", "thread.deleted"])(
+      "leaves no timer when the thread is %s during the rate-limit read",
+      async (event) => {
+        const { thread, emit } = await idleThread();
+        const blocked = { status: "blocked", windows: [{ status: "blocked", resetsAtMs: 27 * MIN }] };
+        thread.rows.push({ type: "provider/rateLimits/updated", createdAt: 0, data: { rateLimits: blocked } });
+        thread.onList = async (types) => {
+          if (!types.includes("provider/rateLimits/updated")) return;
+          thread.onList = null;
+          thread.archivedAt = Date.now();
+          await emit(event);
+        };
+        await vi.advanceTimersByTimeAsync(26 * MIN);
+        expect(thread.onList).toBeNull();
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
 
     it("skips warm compaction when another thread's limit outlasts the cache", async () => {
       const { thread, handlers, info } = await idleThread();
@@ -555,6 +576,118 @@ describe("server", () => {
       await vi.advanceTimersByTimeAsync(10);
       expect(thread.compacted).toEqual(["t1"]);
     });
+  });
+
+  describe("a turn after our compaction failed", () => {
+    /** An earlier compaction awaits a return; a new manual one fails at 1 minute. */
+    async function failedCompaction() {
+      vi.useFakeTimers({ now: 0 });
+      const fake = fakeBb();
+      fake.kv.set("log", [
+        {
+          threadId: "t1",
+          provider: "codex",
+          kind: "warm",
+          tokensBefore: 400_000,
+          tokensAfter: 60_000,
+          at: 0,
+          returnedAt: null,
+        },
+      ]);
+      await plugin(fake.bb);
+      fake.thread.rows.push({ type: "turn/completed", createdAt: 0 });
+      fake.thread.usage = { usedTokens: 200_000, modelContextWindow: 475_000 };
+      await vi.advanceTimersByTimeAsync(MIN);
+      await fake.rpc.compact_now?.({ threadId: "t1" });
+      await fake.emit("thread.active");
+      fake.thread.status = "error";
+      await fake.emit("thread.failed");
+      const returnedAt = () => (fake.kv.get("log") as { returnedAt: number | null }[])[0]?.returnedAt;
+      return { ...fake, returnedAt };
+    }
+
+    it("records a return once BB's retry has failed too", async () => {
+      const { thread, emit, returnedAt } = await failedCompaction();
+      await vi.advanceTimersByTimeAsync(MIN);
+      thread.status = "active";
+      await emit("thread.active");
+      expect(returnedAt()).toBeNull();
+      thread.status = "error";
+      await emit("thread.failed");
+      await vi.advanceTimersByTimeAsync(MIN);
+      thread.status = "active";
+      await emit("thread.active");
+      expect(returnedAt()).toBe(3 * MIN);
+    });
+
+    it("records a return when someone sends a message before any retry", async () => {
+      const { thread, emit, returnedAt } = await failedCompaction();
+      await vi.advanceTimersByTimeAsync(MIN);
+      thread.rows.push({ type: "client/turn/requested", createdAt: Date.now(), data: { initiator: "user" } });
+      thread.status = "active";
+      await emit("thread.active");
+      expect(returnedAt()).toBe(2 * MIN);
+    });
+
+    it("forgets the failed compaction when the thread is archived", async () => {
+      const { rpc, thread, emit } = await failedCompaction();
+      thread.archivedAt = Date.now();
+      await emit("thread.archived");
+      thread.status = "active";
+      await emit("thread.active");
+      // The user's own compaction later is not ours finished on retry.
+      thread.rows.push({ type: "thread/compacted", createdAt: Date.now() });
+      thread.usage = { usedTokens: 30_000, modelContextWindow: 475_000 };
+      thread.status = "idle";
+      await emit("thread.idle");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await rpc.stats?.({})).toMatchObject({ compactions: 1, manual: 0 });
+    });
+  });
+
+  it("logs the first request of a multi-request return turn, caught before later requests replace it", async () => {
+    vi.useFakeTimers({ now: 0 });
+    const { bb, rpc, thread, emit, kv } = fakeBb();
+    await plugin(bb);
+    thread.usage = { usedTokens: 400_000, modelContextWindow: 475_000 };
+    await rpc.compact_now?.({ threadId: "t1" });
+    thread.rows.push({ type: "thread/compacted", createdAt: Date.now() });
+    thread.usage = { usedTokens: 60_000, modelContextWindow: 475_000 };
+    thread.status = "idle";
+    await emit("thread.idle");
+    await vi.advanceTimersByTimeAsync(40 * MIN);
+    thread.status = "active";
+    await emit("thread.active");
+    // BB keeps only the latest usage report, so each request's replaces the last.
+    const report = (inputTokens: number, cachedInputTokens: number) => {
+      thread.rows = thread.rows.filter((r) => r.type !== "thread/tokenUsage/updated");
+      thread.rows.push({
+        type: "thread/tokenUsage/updated",
+        createdAt: Date.now(),
+        data: { tokenUsage: { last: { inputTokens, cachedInputTokens }, promptCacheTtlMs: null } },
+      });
+    };
+    await vi.advanceTimersByTimeAsync(5_000);
+    report(62_000, 1_000);
+    await emit("experimental_thread.events");
+    for (const [inputTokens, cachedInputTokens] of [
+      [70_000, 65_000],
+      [72_000, 66_000],
+    ]) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      thread.rows.push({ type: "item/completed", createdAt: Date.now(), data: { item: { type: "commandExecution" } } });
+      await vi.advanceTimersByTimeAsync(5_000);
+      report(inputTokens ?? 0, cachedInputTokens ?? 0);
+      await emit("experimental_thread.events");
+    }
+    thread.status = "idle";
+    await emit("thread.idle");
+    expect((kv.get("log") as unknown[])[0]).toMatchObject({
+      returnUncachedTokens: 61_000,
+      returnCacheReadTokens: 1_000,
+      returnCacheWriteTokens: 0,
+    });
+    expect(await rpc.stats?.({})).toMatchObject({ tokensNotReRead: 400_000 - 61_000 });
   });
 
   it("learns nothing about the cache lifetime from the first turn after a compaction", async () => {

@@ -99,6 +99,17 @@ event split is still on record matches that model: 8 uncached input, 173,555
 cache read, 41,008 cache write on a 46,038-token context. Measuring it
 directly is tracked in [#23](https://github.com/ysskrishna/bb-idle-compact/issues/23).
 
+Since [#23](https://github.com/ysskrishna/bb-idle-compact/issues/23), new
+entries store `returnUncachedTokens`, `returnCacheReadTokens` and
+`returnCacheWriteTokens` for the first request alone. BB has no per-request
+usage field, so they come from the first usage report after the return, and
+only when that report covers one request: Claude Code reports once per turn,
+summed over its requests, so it is recorded only for a return turn without
+tool calls; Codex reports each request, so its first report after the return
+is recorded when it came before the first tool call finished. Otherwise the
+fields stay null and the stats keep the `tokensAfter` model. The entries
+above predate this and keep their old fields.
+
 ### Real entries (Claude Code, warm, returned)
 
 | Entry | Before | After | Idle at return | Avoided | Compaction | Return turn | Net |
