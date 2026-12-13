@@ -1,10 +1,16 @@
-// An optional sidebar can be absent. If one in use cannot answer, skip the
-// warm turn rather than risk waking a thread the user filed.
+// Shelf providers are the known sidebars plus any plugin that publishes a
+// discoverable listLifecycle with the shared row shape. An optional sidebar can
+// be absent. If one in use cannot answer, skip the warm turn rather than risk
+// waking a thread the user filed.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { filedInInbox, type InboxRow } from "./inbox.js";
 
-const SIDEBARS = ["bb-thread-inbox", "bb-sidebar"];
+/** Known shelf plugins, checked even when they do not publish their method for discovery. */
+const KNOWN_SIDEBARS = ["bb-thread-inbox", "bb-sidebar"];
+const METHOD = "listLifecycle";
+/** Row fields a discovered provider's published output must declare to share the shelf contract. */
+const ROW_FIELDS = ["threadId", "settledAt", "snoozedUntil"];
 const RPC_TIMEOUT_MS = 5_000;
 /** Deeper trees than this are not walked; BB nests delegated threads a few levels at most. */
 const MAX_DEPTH = 20;
@@ -28,6 +34,16 @@ const lifecycleSchema = z
   })
   .passthrough();
 
+type Json = { [key: string]: unknown };
+const field = (value: unknown, key: string): unknown =>
+  typeof value === "object" && value !== null && Object.hasOwn(value, key) ? (value as Json)[key] : undefined;
+
+/** Whether a published JSON Schema output describes `{ rows: [{ threadId, settledAt, snoozedUntil, ... }] }`. */
+function sharesRowContract(outputSchema: unknown) {
+  const row = field(field(field(field(outputSchema, "properties"), "rows"), "items"), "properties");
+  return ROW_FIELDS.every((key) => field(row, key) !== undefined);
+}
+
 export function createInboxReader(bb: BbPluginApi) {
   // The pill asks on every refresh; say each thing once per load.
   const reported = new Set<string>();
@@ -42,7 +58,7 @@ export function createInboxReader(bb: BbPluginApi) {
     try {
       const { rows } = await bb.sdk.plugins.callRpc({
         pluginId,
-        method: "listLifecycle",
+        method: METHOD,
         input: {},
         outputSchema: lifecycleSchema,
         signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
@@ -62,12 +78,30 @@ export function createInboxReader(bb: BbPluginApi) {
     }
   }
 
+  /** The known sidebars plus any plugin publishing the shelf method with the shared row contract. */
+  async function shelfProviders() {
+    try {
+      const methods = await bb.sdk.plugins.experimental_discoverRpc({
+        method: METHOD,
+        signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
+      });
+      const discovered = methods
+        .filter((entry) => entry.method === METHOD && sharesRowContract(entry.outputSchema))
+        .map((entry) => entry.pluginId);
+      return [...new Set([...KNOWN_SIDEBARS, ...discovered])];
+    } catch (error) {
+      reportOnce("rpc-discovery", "info", `unavailable; checking known sidebars only: ${String(error)}`);
+      return KNOWN_SIDEBARS;
+    }
+  }
+
   return {
     /** A child turn wakes its filed ancestors, so check the same path before starting one. */
     async warmSkipReason(threadId: string) {
       let inventory: ReturnType<typeof bb.sdk.plugins.list> | undefined;
       const listPlugins = () => (inventory ??= bb.sdk.plugins.list());
-      const shelves = await Promise.all(SIDEBARS.map((pluginId) => readRows(pluginId, listPlugins)));
+      const providers = await shelfProviders();
+      const shelves = await Promise.all(providers.map((pluginId) => readRows(pluginId, listPlugins)));
       if (shelves.includes(null)) return "sidebar shelves unavailable";
       if (shelves.every((rows) => !rows?.size)) return null;
       const now = Date.now();
@@ -85,7 +119,7 @@ export function createInboxReader(bb: BbPluginApi) {
         // The sidebars stop waking at an archived or deleted ancestor.
         if (id !== threadId && (thread.archivedAt !== null || thread.deletedAt !== null)) return null;
         if (shelves.some((rows) => filedInInbox(rows?.get(thread.id), thread.latestAttentionAt, now))) {
-          return "filed in Thread Inbox or BB Sidebar";
+          return "filed in a sidebar shelf";
         }
         id = thread.parentThreadId;
       }

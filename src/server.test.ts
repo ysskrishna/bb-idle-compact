@@ -10,6 +10,20 @@ interface Row {
   data?: unknown;
 }
 
+/** The JSON Schema a shelf plugin publishes for `listLifecycle`. */
+const SHELF_OUTPUT = {
+  type: "object",
+  properties: {
+    rows: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { threadId: { type: "string" }, settledAt: {}, snoozedUntil: {}, settledOverride: {} },
+      },
+    },
+  },
+};
+
 /** Just enough of BB for the server: storage, events, RPC, and one Codex thread. */
 function fakeBb() {
   const kv = new Map<string, unknown>();
@@ -47,7 +61,22 @@ function fakeBb() {
   });
   const inbox = sidebar("ok");
   const bbSidebar = sidebar("missing");
-  const sidebars: Record<string, ReturnType<typeof sidebar>> = { "bb-thread-inbox": inbox, "bb-sidebar": bbSidebar };
+  /** A third shelf plugin, found only through RPC discovery. */
+  const thirdShelf = sidebar("missing");
+  const sidebars: Record<string, ReturnType<typeof sidebar>> = {
+    "bb-thread-inbox": inbox,
+    "bb-sidebar": bbSidebar,
+    "third-shelf": thirdShelf,
+  };
+  /** Methods plugins publish for discovery, and whether BB's discovery fails. */
+  const discovery = {
+    fails: false,
+    published: [{ pluginId: "third-shelf", method: "listLifecycle", outputSchema: SHELF_OUTPUT }] as Array<{
+      pluginId: string;
+      method: string;
+      outputSchema: unknown;
+    }>,
+  };
   /** Whether BB's plugin list fails, so the reader cannot tell which sidebars are in use. */
   const pluginList = { fails: false };
   const bb = {
@@ -88,6 +117,12 @@ function fakeBb() {
             );
           }
           return outputSchema.parse({ rows: target.rows });
+        },
+        experimental_discoverRpc: async ({ method }: { method: string }) => {
+          if (discovery.fails) throw new Error("HTTP 404: not found");
+          return discovery.published.filter(
+            (entry) => entry.method === method && sidebars[entry.pluginId]?.state !== "missing",
+          );
         },
         list: async () => {
           if (pluginList.fails) throw new Error("HTTP 500: plugin list failed");
@@ -145,7 +180,23 @@ function fakeBb() {
       attempt: "start-turn",
       thread: { id: "t1", status: thread.status, providerId: "codex" },
     });
-  return { bb, rpc, thread, ancestors, inbox, bbSidebar, pluginList, handlers, emit, send, rechecks, warnings, kv };
+  return {
+    bb,
+    rpc,
+    thread,
+    ancestors,
+    inbox,
+    bbSidebar,
+    thirdShelf,
+    discovery,
+    pluginList,
+    handlers,
+    emit,
+    send,
+    rechecks,
+    warnings,
+    kv,
+  };
 }
 
 describe("server", () => {
@@ -557,6 +608,46 @@ describe("server", () => {
         fake.bbSidebar.rows = [{ ...SETTLED, settledAt: null, settledOverride: "active" }];
       });
       expect(active.thread.compacted).toEqual(["t1"]);
+    });
+
+    it("respects a filing in a discovered third shelf plugin, and skips when it cannot answer", async () => {
+      const filed = await warmIdle((fake) => {
+        fake.thirdShelf.state = "ok";
+        fake.thirdShelf.rows = [SETTLED];
+      });
+      expect(filed.thread.attempts).toBe(0);
+      const unreachable = await warmIdle((fake) => {
+        fake.thirdShelf.state = "unreachable";
+      });
+      expect(unreachable.thread.attempts).toBe(0);
+    });
+
+    it("ignores a disabled third shelf plugin and one whose published rows break the shelf contract", async () => {
+      const disabled = await warmIdle((fake) => {
+        fake.thirdShelf.state = "disabled";
+      });
+      expect(disabled.thread.compacted).toEqual(["t1"]);
+      const { bb, thread } = await idleThread((fake) => {
+        fake.thirdShelf.state = "ok";
+        fake.thirdShelf.rows = [SETTLED];
+        fake.discovery.published = [
+          { pluginId: "third-shelf", method: "listLifecycle", outputSchema: { type: "object" } },
+        ];
+      });
+      const call = vi.spyOn(bb.sdk.plugins, "callRpc");
+      await vi.advanceTimersByTimeAsync(26 * MIN);
+      expect(thread.compacted).toEqual(["t1"]);
+      expect(call).not.toHaveBeenCalledWith(expect.objectContaining({ pluginId: "third-shelf" }));
+    });
+
+    it("still checks the known sidebars when BB cannot discover shelf plugins", async () => {
+      const { thread } = await warmIdle((fake) => {
+        fake.discovery.fails = true;
+        fake.thirdShelf.state = "ok";
+        fake.bbSidebar.state = "ok";
+        fake.bbSidebar.rows = [SETTLED];
+      });
+      expect(thread.attempts).toBe(0);
     });
 
     it("does not promise a background compaction for a filed thread", async () => {
