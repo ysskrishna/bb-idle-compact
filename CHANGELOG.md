@@ -7,6 +7,9 @@
 - Deleting an idle thread now cancels its pending compaction before expiry. The timer used to fire anyway and log a `HTTP 404 Thread not found` warning.
 - A compaction before expiry that comes due while the provider is rate limited now waits for the limit to reset, or is skipped with a log line when the reset comes after the cache expires. It used to start a turn that failed at once ([#24](https://github.com/ysskrishna/bb-idle-compact/issues/24)).
 - A compaction that failed and then finished on BB's own retry is now recorded in the log and stats. The thread used to keep its pre-compaction status.
+- The log now records the first request after a return to a compacted thread, split into uncached input, cache reads and cache writes, and "tokens not re-read" uses it when known. It used to store the whole return turn with cache reads and writes added together, which logged millions of cached tokens after a turn of tool calls ([#23](https://github.com/ysskrishna/bb-idle-compact/issues/23)). Entries logged before this keep loading and count as before.
+- A message sent after a failed compaction is recorded as a return again. Every turn after the failure used to count as BB's retry, so the "Compacted" state stayed until the next compaction finished.
+- Archiving a thread while a compaction before expiry waits out a rate limit no longer leaves its timer behind, and archiving forgets a failed compaction that BB's retry could still finish.
 
 ### Changed
 
