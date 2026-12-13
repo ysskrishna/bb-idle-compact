@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-13
+
 ### Fixed
 
 - Deleting an idle thread now cancels its pending compaction before expiry. The timer used to fire anyway and log a `HTTP 404 Thread not found` warning.
