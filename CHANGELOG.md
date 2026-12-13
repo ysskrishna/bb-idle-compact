@@ -14,6 +14,7 @@
 ### Changed
 
 - Claude Code threads now compact from 30% of the model's window by default, up from the global 20%. On a 1M-token window that is 300K instead of 200K; on 200K windows the 100K floor still decides. Settings you already saved keep their value: set **Per provider > Claude Code threshold** to 30% to match. The default will be revisited when return usage is measured ([#23](https://github.com/ysskrishna/bb-idle-compact/issues/23)).
+- Compaction before expiry also respects shelves from any other enabled plugin that publishes a discoverable `listLifecycle` with the Thread Inbox row shape, not only Thread Inbox and BB Sidebar. Those two are still checked when BB cannot list published methods.
 
 ## [0.1.3] - 2026-12-05
 
