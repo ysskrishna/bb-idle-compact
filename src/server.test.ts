@@ -620,6 +620,24 @@ describe("server", () => {
         fake.thirdShelf.state = "unreachable";
       });
       expect(unreachable.thread.attempts).toBe(0);
+      // Rows described through a local reference share the contract too.
+      const referenced = await warmIdle((fake) => {
+        fake.thirdShelf.state = "ok";
+        fake.thirdShelf.rows = [SETTLED];
+        const row = SHELF_OUTPUT.properties.rows.items;
+        fake.discovery.published = [
+          {
+            pluginId: "third-shelf",
+            method: "listLifecycle",
+            outputSchema: {
+              type: "object",
+              properties: { rows: { type: "array", items: { $ref: "#/$defs/row" } } },
+              $defs: { row },
+            },
+          },
+        ];
+      });
+      expect(referenced.thread.attempts).toBe(0);
     });
 
     it("ignores a disabled third shelf plugin and one whose published rows break the shelf contract", async () => {
@@ -648,6 +666,12 @@ describe("server", () => {
         fake.bbSidebar.rows = [SETTLED];
       });
       expect(thread.attempts).toBe(0);
+      const unfiled = await warmIdle((fake) => {
+        fake.discovery.fails = true;
+        fake.bbSidebar.state = "ok";
+        fake.bbSidebar.rows = [{ ...SETTLED, threadId: "other" }];
+      });
+      expect(unfiled.thread.compacted).toEqual(["t1"]);
     });
 
     it("does not promise a background compaction for a filed thread", async () => {

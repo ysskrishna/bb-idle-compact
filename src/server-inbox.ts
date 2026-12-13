@@ -38,9 +38,25 @@ type Json = { [key: string]: unknown };
 const field = (value: unknown, key: string): unknown =>
   typeof value === "object" && value !== null && Object.hasOwn(value, key) ? (value as Json)[key] : undefined;
 
+/** Follows local `#/...` references (BB only publishes local ones), a few hops at most. */
+function resolve(root: unknown, node: unknown): unknown {
+  for (let hop = 0; hop < 5; hop++) {
+    const ref = field(node, "$ref");
+    if (typeof ref !== "string" || !ref.startsWith("#")) return node;
+    node = ref
+      .slice(1)
+      .split("/")
+      .filter(Boolean)
+      .map((part) => part.replaceAll("~1", "/").replaceAll("~0", "~"))
+      .reduce(field, root);
+  }
+  return undefined;
+}
+
 /** Whether a published JSON Schema output describes `{ rows: [{ threadId, settledAt, snoozedUntil, ... }] }`. */
 function sharesRowContract(outputSchema: unknown) {
-  const row = field(field(field(field(outputSchema, "properties"), "rows"), "items"), "properties");
+  const at = (node: unknown, key: string) => resolve(outputSchema, field(resolve(outputSchema, node), key));
+  const row = at(at(at(at(outputSchema, "properties"), "rows"), "items"), "properties");
   return ROW_FIELDS.every((key) => field(row, key) !== undefined);
 }
 
