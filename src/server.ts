@@ -3,7 +3,7 @@
 // context at full price.
 import type { BbPluginApi, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
 import { rpcContract, SETTINGS_CHANGED, STATUS_CHANGED, type ThreadStatus } from "./contract.js";
-import { lastCompactedAt, loadFacts, loadTiming, MAX_EVENT_PAGE, tokenUsage } from "./server-facts.js";
+import { lastCompactedAt, lastRateLimits, loadFacts, loadTiming, MAX_EVENT_PAGE, tokenUsage } from "./server-facts.js";
 import { formatTokens } from "./format.js";
 import {
   addEntry,
@@ -15,6 +15,7 @@ import {
   stats,
 } from "./log.js";
 import { evaluate, type Provider, providerOf, type Settings, warmDueAt } from "./policy.js";
+import { type LimitReport, rateLimitedUntil } from "./ratelimit.js";
 import { createInboxReader } from "./server-inbox.js";
 import { createSettingsStore } from "./server-settings.js";
 import { threadStatus } from "./status.js";
@@ -29,6 +30,8 @@ const IDLE_RETENTION_MS = 24 * 60 * 60_000;
 /** BB reports the context size a moment after a turn ends; wait up to 15 s for it. */
 const SETTLE_TRIES = 10;
 const SETTLE_INTERVAL_MS = 1_500;
+/** Start a warm compaction this long after a rate limit resets. */
+const AFTER_RESET_MS = 30_000;
 
 /** `compacted`: the idle came from this plugin's compaction, so the next turn misses the cache by design. */
 type IdleRecords = Record<string, { at: number; providerId: string; compacted?: boolean }>;
@@ -46,6 +49,10 @@ export default async function plugin(bb: BbPluginApi) {
   const kv = bb.storage.kv;
   /** Compactions this plugin started and has not seen finish. */
   const running = new Map<string, Running>();
+  /** Our compactions whose turn failed; BB's own retry may still finish them. */
+  const failed = new Map<string, Running>();
+  /** The latest rate-limit report from a failed turn, per provider ID. */
+  const limits = new Map<string, LimitReport>();
   /** Cold-return gate per thread: waiting on our compaction, or released. */
   const gate = new Map<string, "compacting" | "done">();
   const warmTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -71,6 +78,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function startCompaction(threadId: string, kind: CompactionKind, provider: Provider, tokensBefore: number) {
     running.set(threadId, { kind, provider, tokensBefore, startedAt: Date.now() });
+    failed.delete(threadId);
     cancelWarm(threadId);
     changed(threadId);
     try {
@@ -206,6 +214,11 @@ export default async function plugin(bb: BbPluginApi) {
     // Another arm for this thread may have run during the awaits; keep one timer.
     cancelWarm(threadId);
     if (dueAt === null) return;
+    scheduleWarm(threadId, providerId, idleAt, dueAt);
+  }
+
+  function scheduleWarm(threadId: string, providerId: string, idleAt: number, at: number) {
+    cancelWarm(threadId);
     const timer = setTimeout(
       () => {
         warmTimers.delete(threadId);
@@ -213,9 +226,34 @@ export default async function plugin(bb: BbPluginApi) {
           bb.log.warn(`warm compaction of ${threadId} failed: ${String(error)}`),
         );
       },
-      Math.max(0, dueAt - Date.now()),
+      Math.max(0, at - Date.now()),
     );
     warmTimers.set(threadId, timer);
+  }
+
+  /**
+   * A compaction started while the provider is rate limited fails within
+   * seconds. Wait for the reset when the cache outlives it; true when waiting
+   * or skipping.
+   */
+  async function rateLimited(threadId: string, providerId: string, idleAt: number, expiresAt: number | null) {
+    const reports = [limits.get(providerId), await lastRateLimits(bb, threadId)].filter(
+      (report): report is LimitReport => report !== undefined && report !== null,
+    );
+    const until = rateLimitedUntil(reports, Date.now());
+    if (until === null) return false;
+    const retryAt = until + AFTER_RESET_MS;
+    const resets = new Date(until).toISOString();
+    if (expiresAt !== null && retryAt < expiresAt) {
+      bb.log.info(`rescheduling warm compaction of ${threadId}: ${providerId} is rate limited until ${resets}`);
+      scheduleWarm(threadId, providerId, idleAt, retryAt);
+    } else {
+      bb.log.info(
+        `skipping warm compaction of ${threadId}: ${providerId} is rate limited past cache expiry (${resets})`,
+      );
+      changed(threadId);
+    }
+    return true;
   }
 
   async function warmFire(threadId: string, providerId: string, idleAt: number) {
@@ -247,6 +285,7 @@ export default async function plugin(bb: BbPluginApi) {
       changed(threadId);
       return;
     }
+    if (await rateLimited(threadId, providerId, idleAt, verdict.expiresAt)) return;
     await startCompaction(threadId, "warm", loaded.facts.provider, loaded.facts.usedTokens);
   }
 
@@ -260,7 +299,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.events.on("thread.active", async ({ thread }) => {
     cancelWarm(thread.id);
-    if (!running.has(thread.id)) {
+    // A turn after our failed compaction may be BB's retry of it, not a return.
+    if (!running.has(thread.id) && !failed.has(thread.id)) {
       lastActive.set(thread.id, Date.now());
       // A held message that was sent another way, or deleted, never used its release.
       if (gate.get(thread.id) === "done") gate.delete(thread.id);
@@ -275,8 +315,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.events.on("thread.idle", async ({ thread }) => {
     const id = thread.id;
-    const run = running.get(id);
+    const run = running.get(id) ?? (await retriedRun(id));
     running.delete(id);
+    failed.delete(id);
     if (gate.get(id) === "compacting") gate.set(id, "done");
     if (providerOf(thread.providerId) === null) return;
     const now = Date.now();
@@ -312,12 +353,37 @@ export default async function plugin(bb: BbPluginApi) {
   // A compaction that fails ends in an error, not idle: release any held
   // message and clear the "Compacting" state.
   bb.events.on("thread.failed", async ({ thread }) => {
-    const ours = running.delete(thread.id);
+    const run = running.get(thread.id);
+    running.delete(thread.id);
     if (gate.get(thread.id) === "compacting") gate.set(thread.id, "done");
-    if (!ours) return;
+    if (run === undefined) return;
+    failed.set(thread.id, run);
     bb.log.warn(`compaction of ${thread.id} failed`);
     changed(thread.id);
     await bb.experimental_hooks.recheck("message.dispatch");
+  });
+
+  /** A failed compaction of ours that BB's retry finished, judged when the thread next goes idle. */
+  async function retriedRun(threadId: string): Promise<Running | undefined> {
+    const run = failed.get(threadId);
+    if (run === undefined) return undefined;
+    const compactedAt = await lastCompactedAt(bb, threadId).catch(() => null);
+    if (compactedAt === null || compactedAt < run.startedAt) return undefined;
+    bb.log.info(`compaction of ${threadId} finished on retry`);
+    return run;
+  }
+
+  // Remember a provider's rate limit from any failed turn, so warm timers on
+  // its other threads wait for the reset instead of failing the same way.
+  bb.events.on("turn.failed", async ({ threadId, errorInfo, rateLimits }) => {
+    const rejected = errorInfo?.category === "rate-limit";
+    if (!rejected && rateLimits?.status !== "blocked") return;
+    try {
+      const providerId = rateLimits?.providerId ?? (await bb.sdk.threads.get({ threadId })).providerId;
+      limits.set(providerId, { state: rateLimits, rejected, at: Date.now() });
+    } catch (error) {
+      bb.log.warn(`could not read the rate limit of ${threadId}: ${String(error)}`);
+    }
   });
 
   bb.events.on("thread.archived", ({ thread }) => {
@@ -330,6 +396,7 @@ export default async function plugin(bb: BbPluginApi) {
     const id = thread.id;
     cancelWarm(id);
     running.delete(id);
+    failed.delete(id);
     gate.delete(id);
     lastActive.delete(id);
     await serial(async () => {
