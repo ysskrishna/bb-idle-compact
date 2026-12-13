@@ -6,6 +6,10 @@
 
 - Deleting an idle thread now cancels its pending compaction before expiry. The timer used to fire anyway and log a `HTTP 404 Thread not found` warning.
 
+### Changed
+
+- Claude Code threads now compact from 30% of the model's window by default, up from the global 20%. On a 1M-token window that is 300K instead of 200K; on 200K windows the 100K floor still decides. Settings you already saved keep their value: set **Per provider > Claude Code threshold** to 30% to match. The default will be revisited when return usage is measured ([#23](https://github.com/ysskrishna/bb-idle-compact/issues/23)).
+
 ## [0.1.3] - 2026-12-05
 
 ### Fixed

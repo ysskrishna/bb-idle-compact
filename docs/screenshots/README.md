@@ -30,7 +30,9 @@ RPC. The defaults are "Learn automatically" (30 minutes to start) and 5 minutes.
   with both disclosures open and BB's `compactExpiredCache` experiment on. The
   stats are the three real compactions from the demo thread (one before expiry,
   one on return, one by the Compact button), whose log was copied into a fresh
-  scratch server for this capture.
+  scratch server for this capture. They predate the 30% Claude Code default:
+  a fresh install now shows "30%" for the Claude Code threshold, not
+  "Use global (20%)".
 - `marketplace-overview.png`: a clearly separate composite joining two real
   composer screenshots side by side (the scheduled tooltip in light, the
   expired tooltip in dark), scaled to 2,000 px wide. It does not depict one

@@ -24,9 +24,14 @@ describe("providerOf", () => {
 
 describe("thresholdFor", () => {
   it("uses the global threshold unless a provider override is set", () => {
-    expect(thresholdFor(s({ threshold: 30 }), "claude")).toBe(30);
+    expect(thresholdFor(s({ threshold: 40, claudeThreshold: 0 }), "claude")).toBe(40);
     expect(thresholdFor(s({ threshold: 30, codexThreshold: 60 }), "codex")).toBe(60);
-    expect(thresholdFor(s({ threshold: 30, codexThreshold: 60 }), "claude")).toBe(30);
+    expect(thresholdFor(s({ threshold: 40, claudeThreshold: 0, codexThreshold: 60 }), "claude")).toBe(40);
+  });
+  it("defaults Claude Code to 30% and Codex to the global 20%", () => {
+    expect(DEFAULT_SETTINGS.claudeThreshold).toBe(30);
+    expect(thresholdFor(s(), "claude")).toBe(30);
+    expect(thresholdFor(s(), "codex")).toBe(20);
   });
 });
 
@@ -55,6 +60,16 @@ describe("evaluate", () => {
     expect(evaluate(base, s({ threshold: 50 }), 0).qualifies).toBe(false);
     const small = { ...base, usedTokens: 99_000, contextWindow: 200_000 };
     expect(evaluate(small, s({ threshold: 20 }), 0).qualifies).toBe(false);
+  });
+  it("by default compacts Claude Code from 300K on a 1M window and from the 100K floor on a 200K window", () => {
+    const claude = { ...base, provider: "claude" as const };
+    const large = (usedTokens: number) => evaluate({ ...claude, usedTokens, contextWindow: 1_000_000 }, s(), 0);
+    expect(large(299_000).qualifies).toBe(false);
+    expect(large(300_000).qualifies).toBe(true);
+    // 30% of 200K is 60K, so the 100K floor is the bar that applies.
+    const small = (usedTokens: number) => evaluate({ ...claude, usedTokens, contextWindow: 200_000 }, s(), 0);
+    expect(small(99_999).qualifies).toBe(false);
+    expect(small(100_000).qualifies).toBe(true);
   });
   it("reports expiry from the last usage plus the lifetime", () => {
     const v = evaluate(base, s(), base.lastUsageAt + 30 * MIN - 1);

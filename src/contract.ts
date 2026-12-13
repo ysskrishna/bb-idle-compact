@@ -10,7 +10,7 @@ export const settingsSchema = z.object({
   coldReturn: z.boolean(),
   /** Percent of the model's context window, 1-100. */
   threshold: percent.min(1),
-  /** 0 uses the global threshold. */
+  /** 0 uses the global threshold. Claude Code defaults to 30, Codex to 0. */
   claudeThreshold: percent,
   codexThreshold: percent,
   /** 0 learns the lifetime, starting at 30 minutes. */
