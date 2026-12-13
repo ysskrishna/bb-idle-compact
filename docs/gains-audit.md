@@ -12,7 +12,7 @@ test threads.
 | Net saving per returned thread | About +$1.90 to +$4.20 per cold return at Claude Opus 5.5 prices, and -$0.57 for the one return that came back while the cache was still warm (inferred from timing; +$1.62 if it was already cold). Across all 18 Claude Code warm compactions the fleet is about +$3.90 net after paying for the 14 that nobody came back to; that figure rests on the largest return, and without it the fleet is about -$0.30. Synthetic tests on contexts just above 100K: +$0.17 and +$0.28 at Sonnet 5.5. |
 | Codex dashboard | Not checked. Listed under [Follow-ups](#follow-ups). |
 | Failures | 4 of 26 compaction starts failed (15%): 3 provider rate-limit rejections and 1 compaction that did not shrink the context. All were transient. Separately, 9 warm timers fired for threads that had been deleted (HTTP 404). |
-| Recommendation | Keep warm compaction on, provisionally: the sample is small. Raise the Claude Code threshold to 30% (`claudeThreshold: 30`); keep everything else at its default. See [Recommendation](#5-recommendation). |
+| Recommendation | Keep warm compaction on, provisionally: the sample is small. Raise the Claude Code threshold to 30% (`claudeThreshold: 30`, the default since [#21](https://github.com/ysskrishna/bb-idle-compact/issues/21)); keep everything else at its default. See [Recommendation](#5-recommendation). |
 
 ## Data and method
 
@@ -304,10 +304,12 @@ Concrete settings:
 - **`coldReturn: true`** stays. No compactions on return happened in the
   window, so there is no data against it.
 
-Four returns is a small sample. The `claudeThreshold` change is proposed in
-[#21](https://github.com/ysskrishna/bb-idle-compact/issues/21) with these
-numbers rather than made here, so the default can be revisited once the
-return-usage logging is fixed and more data exists.
+Four returns is a small sample. `claudeThreshold: 30` is the default since
+[#21](https://github.com/ysskrishna/bb-idle-compact/issues/21); it will be
+revisited once return usage is logged for the first request with cache reads
+and writes kept separate
+([#23](https://github.com/ysskrishna/bb-idle-compact/issues/23)) and more
+data exists.
 
 ## Follow-ups
 
@@ -320,7 +322,7 @@ return-usage logging is fixed and more data exists.
   compaction that BB's own retry finishes ([#24](https://github.com/ysskrishna/bb-idle-compact/issues/24)).
 - Cancel warm timers for deleted threads so they stop logging HTTP 404s
   ([#25](https://github.com/ysskrishna/bb-idle-compact/issues/25)).
-- Consider raising the default Claude Code threshold to 30% ([#21](https://github.com/ysskrishna/bb-idle-compact/issues/21)).
+- Raise the default Claude Code threshold to 30% ([#21](https://github.com/ysskrishna/bb-idle-compact/issues/21)): done; revisit with the data from #23.
 
 ## Appendix A: synthetic test threads
 

@@ -324,6 +324,22 @@ export default async function plugin(bb: BbPluginApi) {
     cancelWarm(thread.id);
   });
 
+  // A deleted thread answers 404 from then on: drop its timer and its idle
+  // record, so neither the timer nor a later re-arm asks BB about it.
+  bb.events.on("thread.deleted", async ({ thread }) => {
+    const id = thread.id;
+    cancelWarm(id);
+    running.delete(id);
+    gate.delete(id);
+    lastActive.delete(id);
+    await serial(async () => {
+      const idle = (await kv.get<IdleRecords>(IDLE_KEY)) ?? {};
+      if (!(id in idle)) return;
+      delete idle[id];
+      await kv.set(IDLE_KEY, idle);
+    });
+  });
+
   // BB reports the context size a moment after a turn ends. Refresh the pill
   // when an idle thread gets such a late update.
   bb.events.on("experimental_thread.events", ({ thread }) => {

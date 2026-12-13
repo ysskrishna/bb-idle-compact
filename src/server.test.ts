@@ -17,9 +17,12 @@ function fakeBb() {
   const rpc: Record<string, (input: unknown) => Promise<unknown>> = {};
   const hooks = new Map<string, (ctx: unknown) => Promise<unknown>>();
   const rechecks: string[] = [];
+  const warnings: string[] = [];
   const thread = {
     status: "idle",
     archivedAt: null as number | null,
+    /** BB answers 404 for a deleted thread. */
+    deleted: false,
     /** Delay for event reads, to make concurrent work overlap. */
     listDelayMs: 0,
     usage: null as { usedTokens: number; modelContextWindow: number } | null,
@@ -55,7 +58,7 @@ function fakeBb() {
       },
     },
     realtime: { publish: () => {} },
-    log: { info: () => {}, warn: () => {} },
+    log: { info: () => {}, warn: (message: string) => warnings.push(message) },
     experimental_hooks: {
       on: (name: string, fn: (ctx: unknown) => Promise<unknown>) => hooks.set(name, fn),
       recheck: async (name: string) => {
@@ -102,7 +105,7 @@ function fakeBb() {
         get: async ({ threadId }: { threadId: string }) => {
           const ancestor = ancestors.get(threadId);
           if (ancestor !== undefined) return { id: threadId, status: "idle", deletedAt: null, ...ancestor };
-          if (threadId !== "t1") throw new Error("HTTP 404: Thread not found");
+          if (threadId !== "t1" || thread.deleted) throw new Error("HTTP 404: Thread not found");
           return {
             id: threadId,
             status: thread.status,
@@ -139,7 +142,7 @@ function fakeBb() {
       attempt: "start-turn",
       thread: { id: "t1", status: thread.status, providerId: "codex" },
     });
-  return { bb, rpc, thread, ancestors, inbox, bbSidebar, pluginList, emit, send, rechecks, kv };
+  return { bb, rpc, thread, ancestors, inbox, bbSidebar, pluginList, emit, send, rechecks, warnings, kv };
 }
 
 describe("server", () => {
@@ -233,6 +236,25 @@ describe("server", () => {
     thread.archivedAt = MIN;
     await vi.advanceTimersByTimeAsync(26 * MIN);
     expect(thread.compacted).toEqual([]);
+  });
+
+  it("forgets a deleted thread instead of failing its warm compaction", async () => {
+    vi.useFakeTimers({ now: 0 });
+    const { bb, rpc, thread, emit, warnings, kv } = fakeBb();
+    await plugin(bb);
+    thread.rows.push({ type: "turn/completed", createdAt: 0 });
+    thread.usage = { usedTokens: 200_000, modelContextWindow: 475_000 };
+    await emit("thread.idle");
+    expect(vi.getTimerCount()).toBe(1);
+    thread.deleted = true;
+    await emit("thread.deleted");
+    expect(vi.getTimerCount()).toBe(0);
+    expect(kv.get("idle")).toEqual({});
+    // A settings save re-arms every idle thread; the deleted one stays forgotten.
+    await rpc.update_settings?.({ threshold: 20 });
+    await vi.advanceTimersByTimeAsync(26 * MIN);
+    expect(thread.attempts).toBe(0);
+    expect(warnings).toEqual([]);
   });
 
   describe("sidebar shelves", () => {

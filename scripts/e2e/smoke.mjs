@@ -24,7 +24,7 @@ try {
     warmIdle: true,
     coldReturn: true,
     threshold: 20,
-    claudeThreshold: 0,
+    claudeThreshold: 30,
     codexThreshold: 0,
     codexTtlMinutes: 0,
     idleMarginMinutes: 5,

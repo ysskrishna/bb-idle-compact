@@ -24,7 +24,8 @@ export const DEFAULT_SETTINGS: Settings = {
   threshold: 20,
   warmIdle: true,
   coldReturn: true,
-  claudeThreshold: 0,
+  /** On a 1M window, 300K clears the break-even return rate (docs/gains-audit.md). */
+  claudeThreshold: 30,
   codexThreshold: 0,
   codexTtlMinutes: 0,
   idleMarginMinutes: 5,
