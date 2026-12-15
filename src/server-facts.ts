@@ -38,14 +38,22 @@ export async function tokenUsage(bb: BbPluginApi, threadId: string, limit: numbe
   );
 }
 
-/** When the first tool call finished at or after `since`, or null. */
-export async function firstToolAt(bb: BbPluginApi, threadId: string, since: number): Promise<number | null> {
+/**
+ * When the first tool call finished at or after `since`, or null. "unknown"
+ * when a full page is all at or after `since`: the first call may be older.
+ */
+export async function firstToolAt(
+  bb: BbPluginApi,
+  threadId: string,
+  since: number,
+): Promise<number | null | "unknown"> {
   const rows = await bb.sdk.threads.events.list({
     threadId,
     types: ["item/completed"],
     order: "desc",
     limit: String(MAX_EVENT_PAGE),
   });
+  if (rows.length === MAX_EVENT_PAGE && rows.every((row) => row.createdAt >= since)) return "unknown";
   const tools = rows.filter(
     (row) => row.type === "item/completed" && row.createdAt >= since && !NOT_TOOLS.has(row.data.item.type),
   );
@@ -73,6 +81,32 @@ export async function lastCompactedAt(bb: BbPluginApi, threadId: string): Promis
     limit: "1",
   });
   return rows[0]?.createdAt ?? null;
+}
+
+/** BB reports the context size a moment after a turn ends; wait up to 15 s for it. */
+const SETTLE_TRIES = 10;
+const SETTLE_INTERVAL_MS = 1_500;
+
+/** The context size after a compaction that started at `startedAt`, or null when it did not compact. */
+export async function compactedSize(
+  bb: BbPluginApi,
+  threadId: string,
+  startedAt: number,
+  tokensBefore: number,
+): Promise<number | null> {
+  let after: number | null = null;
+  let compacted = false;
+  for (let attempt = 0; attempt < SETTLE_TRIES; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, SETTLE_INTERVAL_MS));
+    const [context, compactedAt] = await Promise.all([
+      bb.sdk.threads.context({ threadId }),
+      lastCompactedAt(bb, threadId),
+    ]);
+    after = context.usage?.usedTokens ?? null;
+    compacted = (compactedAt !== null && compactedAt >= startedAt) || (after !== null && after < tokensBefore);
+    if (after !== null && after < tokensBefore) break;
+  }
+  return compacted ? after : null;
 }
 
 /** The thread's latest provider rate-limit snapshot, or null. */

@@ -4,6 +4,7 @@
 import type { BbPluginApi, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
 import { rpcContract, SETTINGS_CHANGED, STATUS_CHANGED, type ThreadStatus } from "./contract.js";
 import {
+  compactedSize,
   lastCompactedAt,
   lastRateLimits,
   lastUserTurnAt,
@@ -28,9 +29,6 @@ const OBS_KEY = "observations:codex";
 const LOG_KEY = "log";
 /** Forget idle records older than this; their caches are long gone. */
 const IDLE_RETENTION_MS = 24 * 60 * 60_000;
-/** BB reports the context size a moment after a turn ends; wait up to 15 s for it. */
-const SETTLE_TRIES = 10;
-const SETTLE_INTERVAL_MS = 1_500;
 /** Start a warm compaction this long after a rate limit resets. */
 const AFTER_RESET_MS = 30_000;
 
@@ -61,6 +59,8 @@ export default async function plugin(bb: BbPluginApi) {
   const lastActive = new Map<string, number>();
   /** Threads whose warm timer is checking whether to compact right now. */
   const firing = new Set<string>();
+  /** Archived or deleted threads, until their next turn; checked after every idle await. */
+  const forgotten = new Set<string>();
 
   // Storage writes are read-modify-write; run them one at a time.
   let queue: Promise<unknown> = Promise.resolve();
@@ -106,25 +106,12 @@ export default async function plugin(bb: BbPluginApi) {
 
   /** Our compaction turn ended: log it if the context really was compacted. */
   async function finishCompaction(threadId: string, run: Running) {
-    let after: number | null = null;
-    let compacted = false;
-    for (let attempt = 0; attempt < SETTLE_TRIES; attempt++) {
-      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, SETTLE_INTERVAL_MS));
-      const [context, compactedAt] = await Promise.all([
-        bb.sdk.threads.context({ threadId }),
-        lastCompactedAt(bb, threadId),
-      ]);
-      after = context.usage?.usedTokens ?? null;
-      compacted =
-        (compactedAt !== null && compactedAt >= run.startedAt) || (after !== null && after < run.tokensBefore);
-      if (after !== null && after < run.tokensBefore) break;
-    }
-    if (!compacted || after === null) {
+    const tokensAfter = await compactedSize(bb, threadId, run.startedAt, run.tokensBefore);
+    if (tokensAfter === null) {
       bb.log.warn(`compaction of ${threadId} ended without a smaller context`);
       return;
     }
-    const tokensAfter = after;
-    await serial(async () => {
+    const returned = await serial(async () => {
       const now = Date.now();
       // A message sent while waiting for the size already ended the "Compacted" state.
       const startedAt = lastActive.get(threadId);
@@ -141,7 +128,11 @@ export default async function plugin(bb: BbPluginApi) {
         returnCacheWriteTokens: null,
       };
       await kv.set(LOG_KEY, addEntry(await readLog(), entry, now));
+      if (entry.returnedAt !== null) returnUsage.returned(threadId);
+      return entry.returnedAt !== null;
     });
+    // That return turn may have reported its first request already.
+    if (returned) await returnUsage.record(threadId, false);
     changed(threadId);
     bb.realtime.publish(SETTINGS_CHANGED, {});
   }
@@ -267,7 +258,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function warmCheckAndStart(threadId: string, providerId: string, idleAt: number) {
-    if ((await readIdle())[threadId]?.at !== idleAt) return; // newer activity since
+    if (forgotten.has(threadId) || (await readIdle())[threadId]?.at !== idleAt) return; // newer activity since
     const thread = await bb.sdk.threads.get({ threadId });
     if (thread.status !== "idle" || thread.archivedAt !== null || running.has(threadId)) return;
     const s = await settings.get();
@@ -313,6 +304,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.events.on("thread.active", async ({ thread }) => {
+    forgotten.delete(thread.id);
     cancelWarm(thread.id);
     if (!running.has(thread.id) && !(await isRetry(thread.id))) {
       lastActive.set(thread.id, Date.now());
@@ -338,6 +330,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (providerOf(thread.providerId) === null) return;
     const now = Date.now();
     const previous = await serial(async () => {
+      if (forgotten.has(id)) return undefined;
       const idle = await readIdle();
       const before = idle[id];
       idle[id] = { at: now, providerId: thread.providerId, ...(run === undefined ? {} : { compacted: true }) };
@@ -356,6 +349,7 @@ export default async function plugin(bb: BbPluginApi) {
       );
       return;
     }
+    if (forgotten.has(id)) return;
     await returnUsage.record(id, true);
     // After a compaction the next request has a new prefix and misses the cache
     // whatever the lifetime, so it says nothing about how long the cache lives.
@@ -406,6 +400,7 @@ export default async function plugin(bb: BbPluginApi) {
   // timer, any pending retry and its idle record, so neither a timer nor a
   // later re-arm asks BB about it. A deleted thread answers 404 from then on.
   async function forget(id: string) {
+    forgotten.add(id);
     cancelWarm(id);
     failed.delete(id);
     returnUsage.forget(id);
