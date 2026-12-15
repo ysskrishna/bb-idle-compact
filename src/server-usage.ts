@@ -26,7 +26,9 @@ export function createReturnUsage(bb: BbPluginApi, log: LogAccess) {
       firstToolAt(bb, threadId, returnedAt),
     ]);
     if (!rows.some((r) => r.createdAt >= returnedAt) || !awaiting.delete(threadId)) return;
-    // A full page that is all newer than the return cannot show its first report.
+    // A full page that is all newer than the return cannot show its first
+    // report, or whether a tool call came before it.
+    if (toolAt === "unknown") return;
     if (rows.length === MAX_EVENT_PAGE && rows.every((r) => r.createdAt >= returnedAt)) return;
     await log.update((entries) => fillReturnUsage(entries, threadId, rows, toolAt));
   }
