@@ -27,7 +27,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Install fixture provider CLI
-        run: npm install --global @openai/codex@latest
+        # Exact Codex version: "latest" can resolve mid-publish, before the
+        # platform binary package exists, and the fixture CLI fails to start.
+        run: npm install --global @openai/codex@0.177.4
       - name: Install process inspection tools
         run: sudo apt-get update && sudo apt-get install -y lsof procps
       - name: Check process guard

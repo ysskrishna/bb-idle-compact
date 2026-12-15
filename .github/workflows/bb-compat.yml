@@ -25,5 +25,7 @@ jobs:
     with:
       bb-version: ${{ inputs.bb-version }}
       always-test: true
-      codex-version: latest
+      # Exact Codex version: "latest" can resolve mid-publish, before the
+      # platform binary package exists, and the fixture CLI fails to start.
+      codex-version: 0.177.4
       apt-packages: lsof procps

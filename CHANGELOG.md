@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- CI installs an exact Codex CLI version (0.177.4) instead of `latest`, which can resolve during a publish before the platform binary package exists and break the scratch BB.
+
 ## [0.1.4] - 2026-12-13
 
 ### Fixed
