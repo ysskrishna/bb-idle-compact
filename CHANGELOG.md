@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add Context7 and DeepWiki documentation badges to the README.
+
 ### Changed
 
 - CI installs an exact Codex CLI version (0.177.4) instead of `latest`, which can resolve during a publish before the platform binary package exists and break the scratch BB.
