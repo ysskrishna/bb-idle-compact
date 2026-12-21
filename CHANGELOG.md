@@ -2,9 +2,20 @@
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-22
+
+### Added
+
+- Add Context7 and DeepWiki documentation badges to the README.
+
 ### Changed
 
 - CI installs an exact Codex CLI version (0.177.4) instead of `latest`, which can resolve during a publish before the platform binary package exists and break the scratch BB.
+
+### Fixed
+
+- Measure returns that arrive while compaction stats are being logged, and leave return usage unknown when the tool-event page is full.
+- Avoid recreating state for threads that are forgotten while compaction is being recorded.
 
 ## [0.1.4] - 2026-12-13
 
