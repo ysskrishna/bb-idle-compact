@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- CLAUDE.md now imports AGENTS.md, so Claude Code loads the repository rules.
+
 ## [0.1.5] - 2026-12-22
 
 ### Added
